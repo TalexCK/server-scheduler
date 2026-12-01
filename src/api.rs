@@ -242,6 +242,7 @@ async fn terminate_server(
   Ok(Json(state.manager.stop(&server_id).await?))
 }
 
+
 async fn restart_server(
   State(state): State<ApiState>,
   Path(server_id): Path<String>,

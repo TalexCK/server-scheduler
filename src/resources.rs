@@ -77,6 +77,9 @@ pub enum Source {
   Url {
     url: String,
   },
+  Oss {
+    key: String,
+  },
   Modrinth {
     project: String,
     version: String,
@@ -722,12 +725,71 @@ impl Updater {
       // Operator-managed local files are trusted and linked directly, without hash checks.
       return Ok(input);
     }
+    if let Source::Oss { key } = &file.source {
+      if self.config.value.oss.is_none() {
+        return Err(io::Error::other("OSS source requires scheduler oss configuration").into());
+      }
+      validate_oss_source(key, &file.sha256)?;
+    }
+    let shared = self
+      .config
+      .value
+      .oss
+      .as_ref()
+      .and_then(|oss| oss.shared_cache_dir.as_deref());
+    let cache_root = shared.unwrap_or(objects);
+    if !file.sha256.is_empty() && !valid_sha256(&file.sha256) {
+      return Err(io::Error::other("invalid SHA-256").into());
+    }
+    if file.sha256.len() == 64
+      && let Some(shared) = shared
+    {
+      let object = shared.join(&file.sha256[..2]).join(&file.sha256);
+      if verified(&object, file).await? {
+        ensure_readonly(&object)?;
+        eprintln!("Shared cache hit: {}", file.target.display());
+        return Ok(object);
+      }
+    }
     if file.sha256.len() == 64 {
       let object = objects.join(&file.sha256[..2]).join(&file.sha256);
       if verified(&object, file).await? {
         eprintln!("Cache hit: {}", file.target.display());
         return Ok(object);
       }
+    }
+    if let Source::Oss { key } = &file.source {
+      let oss = self.config.value.oss.as_ref().unwrap();
+      let root = cache_root;
+      let object = root.join(&file.sha256[..2]).join(&file.sha256);
+      tokio::fs::create_dir_all(object.parent().unwrap()).await?;
+      let lock_path = root.join("locks").join(format!("{}.lock", file.sha256));
+      tokio::fs::create_dir_all(lock_path.parent().unwrap()).await?;
+      let lock_path_for_task = lock_path.clone();
+      let _lock = tokio::task::spawn_blocking(move || ObjectLock::acquire(&lock_path_for_task))
+        .await??;
+      if verified(&object, file).await? {
+        ensure_readonly(&object)?;
+        return Ok(object);
+      }
+      let temporary = root.join(format!(".part-{}", Uuid::new_v4()));
+      let maximum = if file.size > 0 {
+        file.size
+      } else {
+        64 * 1024 * 1024 * 1024
+      };
+      let result = crate::oss::get_file(oss, key, &temporary, maximum).await;
+      if let Err(error) = result {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error);
+      }
+      if !verified(&temporary, file).await? {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(io::Error::other("OSS object size or SHA-256 mismatch").into());
+      }
+      set_readonly(&temporary)?;
+      std::fs::rename(&temporary, &object)?;
+      return Ok(object);
     }
     // Latest metadata resolves to an immutable URL or exact upstream version ID.
     // Remember its local SHA-256 so SHA-512-only and Fabric downloads are reused too.
@@ -739,25 +801,48 @@ impl Updater {
         file.size
       ))?)
     );
-    let index = objects.join("indices").join(format!("{cache_key}.json"));
-    if let Ok(bytes) = tokio::fs::read(&index).await {
-      if let Ok(cached) = serde_json::from_slice::<ResourceFile>(&bytes) {
-        if cached.sha256.len() == 64 && cached.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-          let object = objects.join(&cached.sha256[..2]).join(&cached.sha256);
-          let mut expected = file.clone();
+    let index = cache_root.join("indices").join(format!("{cache_key}.json"));
+    tokio::fs::create_dir_all(cache_root).await?;
+    let lock = if cache_root != objects {
+      let lock_path = cache_root.join("locks").join(format!("{}.lock",
+        if file.sha256.is_empty() { &cache_key } else { &file.sha256 }
+      ));
+      tokio::fs::create_dir_all(lock_path.parent().unwrap()).await?;
+      Some(
+        tokio::task::spawn_blocking(move || ObjectLock::acquire(&lock_path))
+          .await??,
+      )
+    } else {
+      None
+    };
+    for root in shared.into_iter().chain((shared != Some(cache_root)).then_some(cache_root)) {
+      let candidate_index = root.join("indices").join(format!("{cache_key}.json"));
+      if let Ok(bytes) = tokio::fs::read(&candidate_index).await
+        && let Ok(cached) = serde_json::from_slice::<ResourceFile>(&bytes)
+        && valid_sha256(&cached.sha256)
+      {
+        let object = root.join(&cached.sha256[..2]).join(&cached.sha256);
+        let mut expected = file.clone();
+        if expected.sha256.is_empty() {
           expected.sha256 = cached.sha256;
-          if expected.size == 0 {
-            expected.size = cached.size;
-          }
-          if verified(&object, &expected).await? {
-            eprintln!("Cache hit: {}", file.target.display());
-            return Ok(object);
-          }
+        }
+        if expected.size == 0 {
+          expected.size = cached.size;
+        }
+        if verified(&object, &expected).await? {
+          eprintln!("Cache hit: {}", file.target.display());
+          return Ok(object);
         }
       }
     }
-    tokio::fs::create_dir_all(objects).await?;
-    let temporary = objects.join(format!(".part-{}", Uuid::new_v4()));
+    if file.sha256.len() == 64 {
+      let object = cache_root.join(&file.sha256[..2]).join(&file.sha256);
+      if verified(&object, file).await? {
+        ensure_readonly(&object)?;
+        return Ok(object);
+      }
+    }
+    let temporary = cache_root.join(format!(".part-{}", Uuid::new_v4()));
     let result: Result<PathBuf> = async {
       match &file.source {
         Source::File { .. } => unreachable!(),
@@ -806,8 +891,11 @@ impl Updater {
         );
       }
       let (hash, size) = digest_file(&temporary)?;
-      let object = objects.join(&hash[..2]).join(&hash);
+      let object = cache_root.join(&hash[..2]).join(&hash);
       tokio::fs::create_dir_all(object.parent().unwrap()).await?;
+      if cache_root != objects {
+        set_readonly(&temporary)?;
+      }
       tokio::fs::rename(&temporary, &object).await?;
       let mut cached = file.clone();
       cached.sha256 = hash;
@@ -820,6 +908,7 @@ impl Updater {
     if result.is_err() {
       let _ = tokio::fs::remove_file(&temporary).await;
     }
+    drop(lock);
     result
   }
 }
@@ -971,6 +1060,7 @@ async fn resolve_url(client: &reqwest::Client, source: &Source) -> Result<String
       "https://api.spiget.org/v2/resources/{resource_id}/versions/{version_id}/download"
     )),
     Source::File { .. }
+    | Source::Oss { .. }
     | Source::ModrinthLatest { .. }
     | Source::PaperLatest { .. }
     | Source::SpigotLatest { .. }
@@ -1053,6 +1143,11 @@ fn relative(path: &Path) -> Result<()> {
   }
   Ok(())
 }
+
+fn valid_sha256(value: &str) -> bool {
+  value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn validate_manifest(kind: &str, manifest: &Manifest) -> Result<()> {
   if manifest.schema_version != 1 {
     return Err(io::Error::other("unsupported resource manifest schema").into());
@@ -1075,11 +1170,7 @@ fn validate_manifest(kind: &str, manifest: &Manifest) -> Result<()> {
       );
       if !latest
         && !matches!(file.source, Source::File { .. })
-        && (file.sha256.len() != 64
-          || !file
-            .sha256
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        && !valid_sha256(&file.sha256)
       {
         return Err(io::Error::other("invalid SHA-256").into());
       }
@@ -1094,6 +1185,7 @@ fn validate_manifest(kind: &str, manifest: &Manifest) -> Result<()> {
           }
         }
         Source::Url { url } => validate_url(url)?,
+        Source::Oss { key } => validate_oss_source(key, &file.sha256)?,
         _ => {}
       }
     }
@@ -1202,8 +1294,15 @@ fn extract_archive(path: &Path, target: &Path) -> Result<()> {
   visit_archive(path, Some(target))
 }
 fn visit_archive(path: &Path, target: Option<&Path>) -> Result<()> {
-  let input = std::fs::File::open(path)?;
-  let decoder = flate2::read::GzDecoder::new(input);
+  use std::io::BufRead;
+  let mut input = io::BufReader::new(std::fs::File::open(path)?);
+  let decoder: Box<dyn Read> = if path.extension().is_some_and(|ext| ext == "zst")
+    || input.fill_buf()?.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+  {
+    Box::new(zstd::stream::read::Decoder::with_buffer(input)?)
+  } else {
+    Box::new(flate2::bufread::GzDecoder::new(input))
+  };
   let mut archive = tar::Archive::new(decoder);
   let mut total = 0u64;
   let mut seen = std::collections::BTreeSet::new();
@@ -1252,6 +1351,66 @@ fn digest_file(path: &Path) -> Result<(String, u64)> {
   }
   Ok((format!("{:x}", hash.finalize()), size))
 }
+fn validate_oss_source(key: &str, sha256: &str) -> Result<()> {
+  if sha256.len() != 64
+    || !sha256
+      .bytes()
+      .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+  {
+    return Err(io::Error::other("OSS resources require a lowercase SHA-256").into());
+  }
+  let prefix = format!("cas/sha256/{}/{}.", &sha256[..2], sha256);
+  if !key.starts_with(&prefix)
+    || !["jar", "tar.zst", "tar.gz"].contains(&&key[prefix.len()..])
+  {
+    return Err(io::Error::other("OSS key does not match its content-addressed SHA-256").into());
+  }
+  Ok(())
+}
+
+fn set_readonly(path: &Path) -> io::Result<()> {
+  let mut permissions = std::fs::metadata(path)?.permissions();
+  permissions.set_readonly(true);
+  std::fs::set_permissions(path, permissions)
+}
+
+fn ensure_readonly(path: &Path) -> io::Result<()> {
+  if !std::fs::metadata(path)?.permissions().readonly() {
+    set_readonly(path)?;
+  }
+  Ok(())
+}
+
+struct ObjectLock(std::fs::File);
+impl ObjectLock {
+  fn acquire(path: &Path) -> Result<Self> {
+    let file = std::fs::OpenOptions::new()
+      .create(true)
+      .truncate(false)
+      .write(true)
+      .open(path)?;
+    #[cfg(unix)]
+    {
+      use std::os::fd::AsRawFd;
+      if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error().into());
+      }
+    }
+    Ok(Self(file))
+  }
+}
+impl Drop for ObjectLock {
+  fn drop(&mut self) {
+    #[cfg(unix)]
+    {
+      use std::os::fd::AsRawFd;
+      unsafe {
+        libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+      }
+    }
+  }
+}
+
 pub(crate) struct UpdateLock(std::fs::File);
 impl UpdateLock {
   pub(crate) fn acquire(path: &Path) -> Result<Self> {
@@ -1969,5 +2128,68 @@ printf 'loader library' > "$output/libraries/net/fabricmc/fabric-loader/loader.j
       std::fs::read(runtime.join("world/level.dat")).unwrap(),
       b"world"
     );
+  }
+
+  #[test]
+  fn zstd_archive_uses_the_same_safe_extractor() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("world.tar.zst");
+    let encoder = zstd::stream::write::Encoder::new(std::fs::File::create(&path).unwrap(), 1)
+      .unwrap();
+    let mut archive = tar::Builder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(5);
+    header.set_mode(0o644);
+    header.set_cksum();
+    archive
+      .append_data(&mut header, "world/level.dat", &b"world"[..])
+      .unwrap();
+    archive.into_inner().unwrap().finish().unwrap();
+    let runtime = temp.path().join("runtime");
+    extract_archive(&path, &runtime).unwrap();
+    assert_eq!(
+      std::fs::read(runtime.join("world/level.dat")).unwrap(),
+      b"world"
+    );
+  }
+
+  #[tokio::test]
+  async fn oss_source_reuses_verified_shared_object() {
+    let (temp, config) = fixture().await;
+    let bytes = b"shared object";
+    let sha256 = format!("{:x}", Sha256::digest(bytes));
+    let shared = temp.path().join("shared-cas");
+    let object = shared.join(&sha256[..2]).join(&sha256);
+    std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+    std::fs::write(&object, bytes).unwrap();
+    let mut config = (*config).clone();
+    config.value.oss = Some(crate::config::OssConfig {
+      endpoint: "https://s3.example.com".into(),
+      region: "test-1".into(),
+      bucket: "packs".into(),
+      access_key_id: "access".into(),
+      secret_access_key: "secret".into(),
+      force_path_style: true,
+      shared_cache_dir: Some(shared),
+    });
+    let file = ResourceFile {
+      target: "server.jar".into(),
+      sha256: sha256.clone(),
+      sha512: None,
+      size: bytes.len() as u64,
+      source: Source::Oss {
+        key: format!("cas/sha256/{}/{}.jar", &sha256[..2], sha256),
+      },
+    };
+    let updater = Updater::new(Arc::new(config));
+    let resolved = updater
+      .obtain(
+        &reqwest::Client::new(),
+        &file,
+        &temp.path().join("local-objects"),
+      )
+      .await
+      .unwrap();
+    assert_eq!(resolved, object);
   }
 }

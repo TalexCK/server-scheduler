@@ -1,0 +1,57 @@
+name: Package NixOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+        with:
+          set_as_trusted_user: false
+          enable_kvm: false
+      - name: Build package
+        run: |
+          nix build .#minigames --no-link --print-out-paths > package-path
+      - name: Smoke-test the packaged runtime
+        run: |
+          package=$(cat package-path)
+          "$package/bin/server-scheduler" --version
+          "$package/bin/server-scheduler" host-agent --help
+          project=$(mktemp -d)
+          trap 'rm -rf "$project"' EXIT
+          mkdir -p "$project/scripts"
+          cat > "$project/scripts/operator.sh" <<'SH'
+          set -euo pipefail
+          test "$1" = check
+          test "$SHTECHCRAFT_RUNTIME_READY" = 1
+          test -x "$SHTECHCRAFT_JAVA21_HOME/bin/java"
+          test -x "$SHTECHCRAFT_JAVA25_HOME/bin/java"
+          "$SHTECHCRAFT_POSTGRES_HOME/bin/psql" --version
+          "$SHTECHCRAFT_SCHEDULER_BINARY" --version
+          SH
+          SHTECHCRAFT_ROOT="$project" "$package/bin/minigames-check"
+      - name: Export downloadable closure
+        run: |
+          mkdir artifacts
+          cp package-path artifacts/store-path.txt
+          closure=$(nix-store --query --requisites "$(cat package-path)")
+          mapfile -t paths <<< "$closure"
+          nix-store --export "${paths[@]}" | zstd -T0 -q -o artifacts/minigames-nixos-x86_64-linux.nar.zst
+          cd artifacts
+          sha256sum minigames-nixos-x86_64-linux.nar.zst store-path.txt > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: minigames-nixos-x86_64-linux
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

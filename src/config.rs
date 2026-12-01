@@ -20,6 +20,20 @@ pub enum JavaVersion {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OssConfig {
+  pub endpoint: String,
+  pub region: String,
+  pub bucket: String,
+  pub access_key_id: String,
+  pub secret_access_key: String,
+  #[serde(default)]
+  pub force_path_style: bool,
+  #[serde(default)]
+  pub shared_cache_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchedulerConfig {
   pub api: ApiConfig,
   pub bridge: BridgeConfig,
@@ -31,6 +45,8 @@ pub struct SchedulerConfig {
   pub frpc_core: PathBuf,
   pub java: JavaHomes,
   pub paths: PathsConfig,
+  #[serde(default)]
+  pub oss: Option<OssConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,8 +68,21 @@ pub struct BridgeConfig {
   pub transfer_max_attempts: u32,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresMode {
+  #[default]
+  Local,
+  Managed,
+}
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresConfig {
+  #[serde(default)]
+  pub mode: PostgresMode,
+  #[serde(default = "default_postgres_environment")]
+  pub environment: String,
   pub home: PathBuf,
   pub host: String,
   pub port: u16,
@@ -354,30 +383,7 @@ impl SchedulerConfig {
         "bridge transfer retry limits are invalid".into(),
       ));
     }
-    if self.postgresql.host.trim().is_empty() || self.postgresql.host.contains(['\r', '\n']) {
-      return Err(ConfigError::Validation(
-        "PostgreSQL host must contain a single non-empty line".into(),
-      ));
-    }
-    if self.postgresql.port == 0 {
-      return Err(ConfigError::Validation(
-        "PostgreSQL port must be greater than zero".into(),
-      ));
-    }
-    validate_environment_name(&self.postgresql.username).map_err(|_| {
-      ConfigError::Validation("PostgreSQL username contains invalid characters".into())
-    })?;
-    if self.postgresql.password.is_empty()
-      || !self
-        .postgresql
-        .password
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || "._~!@#$%^&*+=-".contains(character))
-    {
-      return Err(ConfigError::Validation(
-        "PostgreSQL password contains invalid characters".into(),
-      ));
-    }
+    self.postgresql.validate()?;
     if self.ports.velocity == 0 || self.ports.start == 0 || self.ports.end < self.ports.start {
       return Err(ConfigError::Validation(
         "server port allocation range is invalid".into(),
@@ -394,9 +400,94 @@ impl SchedulerConfig {
       ));
     }
     validate_relative_path(&self.frpc_core)?;
+    if let Some(oss) = &self.oss {
+      let endpoint = reqwest::Url::parse(&oss.endpoint)
+        .map_err(|error| ConfigError::Validation(format!("invalid OSS endpoint: {error}")))?;
+      if endpoint.scheme() != "https"
+        || endpoint.host_str().is_none()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+        || endpoint.path() != "/"
+        || [
+          &oss.region,
+          &oss.bucket,
+          &oss.access_key_id,
+          &oss.secret_access_key,
+        ]
+        .iter()
+        .any(|value| value.is_empty() || value.contains(['\r', '\n']))
+      {
+        return Err(ConfigError::Validation(
+          "OSS requires an HTTPS root endpoint and non-empty single-line credentials".into(),
+        ));
+      }
+      if oss.bucket.len() < 3
+        || oss.bucket.len() > 63
+        || !oss
+          .bucket
+          .bytes()
+          .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.'))
+        || oss.bucket.starts_with('-')
+        || oss.bucket.starts_with('.')
+        || oss.bucket.ends_with('-')
+        || oss.bucket.ends_with('.')
+        || oss.bucket.contains("..")
+      {
+        return Err(ConfigError::Validation("invalid OSS bucket name".into()));
+      }
+      if let Some(path) = &oss.shared_cache_dir
+        && !path.is_absolute()
+      {
+        return Err(ConfigError::Validation(
+          "OSS shared_cache_dir must be absolute".into(),
+        ));
+      }
+    }
     Ok(())
   }
 }
+impl PostgresConfig {
+  fn validate(&self) -> Result<(), ConfigError> {
+    if self.environment != "production" {
+      return Err(ConfigError::Validation(
+        "PostgreSQL environment must be \"production\"".into(),
+      ));
+    }
+    if self.host.trim().is_empty() || self.host.contains(['\r', '\n']) {
+      return Err(ConfigError::Validation(
+        "PostgreSQL host must contain a single non-empty line".into(),
+      ));
+    }
+    if self.port == 0 {
+      return Err(ConfigError::Validation(
+        "PostgreSQL port must be greater than zero".into(),
+      ));
+    }
+    if self.mode == PostgresMode::Local && !matches!(self.host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+      return Err(ConfigError::Validation(
+        "local PostgreSQL mode must use a loopback host".into(),
+      ));
+    }
+    validate_environment_name(&self.username).map_err(|_| {
+      ConfigError::Validation("PostgreSQL username contains invalid characters".into())
+    })?;
+    if self.password.is_empty()
+      || !self.password.chars().all(|character| {
+        character.is_ascii_alphanumeric() || "._~!@#$%^&*+=-".contains(character)
+      })
+    {
+      return Err(ConfigError::Validation(
+        "PostgreSQL password contains invalid characters".into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
+fn default_postgres_environment() -> String { "production".into() }
+
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1129,6 +1220,25 @@ mod tests {
   fn identifiers_reject_path_segments() {
     assert!(validate_id("paper-1").is_ok());
     assert!(validate_id("../paper").is_err());
+  }
+
+  #[test]
+  fn postgres_modes_preserve_local_defaults_and_reject_aliases() {
+    let local: PostgresConfig = serde_json::from_value(serde_json::json!({
+      "home":"postgres", "host":"127.0.0.1", "port":5432,
+      "username":"minigames", "password":"test-password"
+    })).unwrap();
+    assert_eq!(local.mode, PostgresMode::Local);
+    assert_eq!(local.environment, "production");
+    assert!(local.validate().is_ok());
+
+    let mut managed = local.clone();
+    managed.mode = PostgresMode::Managed;
+    managed.host = "127.0.0.1".into();
+    managed.port = 6432;
+    assert!(managed.validate().is_ok());
+    managed.environment = "shared".into();
+    assert!(managed.validate().is_err());
   }
 
   #[test]

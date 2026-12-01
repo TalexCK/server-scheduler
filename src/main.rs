@@ -5,9 +5,11 @@ mod config;
 mod daily_log;
 mod dependency_cache;
 mod deployment;
+mod host_agent;
 mod layout;
 mod manager;
 mod network;
+mod oss;
 mod protocol;
 mod resources;
 mod runtime;
@@ -47,6 +49,8 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum SchedulerCommand {
+  /// Run the host lifecycle and authenticated proxy service.
+  HostAgent,
   Start {
     server_id: Option<String>,
     #[arg(long = "player", alias = "players", value_delimiter = ',', num_args = 1..)]
@@ -92,8 +96,13 @@ enum SchedulerCommand {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let arguments = Arguments::parse();
+  match &arguments.command {
+    SchedulerCommand::HostAgent => return host_agent::run(arguments.config).await,
+    _ => {}
+  }
   let config = Arc::new(LoadedConfig::load(&arguments.config).await?);
   match arguments.command {
+    SchedulerCommand::HostAgent => unreachable!(),
     SchedulerCommand::Start { server_id, players } => match server_id {
       Some(server_id) => {
         let value = SchedulerClient::new(&config)?

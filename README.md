@@ -73,6 +73,8 @@ cargo build --release --locked
     "transfer_max_attempts": 2
   },
   "postgresql": {
+    "mode": "local",
+    "environment": "production",
     "home": "/path/to/postgresql",
     "host": "127.0.0.1",
     "port": 5432,
@@ -107,14 +109,18 @@ cargo build --release --locked
 }
 ```
 
-`api.token` 与 `bridge.token` 都必须至少包含 32 个字符。PostgreSQL 主目录、连接
-参数以及 Java 21、Java 25 的 Home 均由此文件统一配置。
+`api.token` 与 `bridge.token` 都必须至少包含 32 个字符。`postgresql.mode` 缺省为
+`local`，保持原本的本机 PostgreSQL 行为；`managed` 表示数据库生命周期由外部负责，
+Scheduler 只把显式的 host、port、username、password 渲染给插件。生产配置必须声明
+`environment: "production"`。由于现有插件的 TLS 参数格式不一致，托管模式应连接同机
+回环地址上的受信 TLS 代理；代理经专有网络/同地域互联或校验证书的 TLS 连接国内数据库，
+不得把无 TLS 的公网 PostgreSQL 端口直接填入插件配置。
 
 Scheduler 已移除面向 `scheduler-web` 的公网数据库发布与排行榜上传功能：不再连接、
 建表或写入 Web 数据库，`POST /bridge/v1/leaderboards`、`POST /bridge/v1/sync` 和
 Velocity 的 `/network sync` 已删除。旧配置中的 `public-database` 会被忽略，升级不会
-连接或删除其中指定的数据库。游戏插件使用的本地 PostgreSQL 配置与 Bridge 的玩家
-状态上报、目录轮询和传送功能继续保留。
+连接或删除其中指定的数据库。游戏插件使用的 PostgreSQL 配置与 Bridge 的玩家状态上报、
+目录轮询和传送功能继续保留。
 
 Velocity 使用 `ports.velocity` 的固定入口端口。普通子服务器从 `ports.start` 开始
 选择第一个未被当前 Scheduler 实例、宿主机其他进程或端口复用冷却占用的端口。子服
@@ -653,4 +659,59 @@ Paper 更新阶段提前准备 Minecraft/运行依赖；旧运行缓存不会覆
 
 日志按宿主机日期轮转，每分钟检查；64 MiB 提前轮转，gzip 压缩后清空当前文件，
 归档保留 14 天。启动过程的 stdout/stderr 另存 logs/scheduler-bootstrap.log。
-部署 flake 提供 minigames-start/stop/update/check 和 scheduler，.envrc 使用小型子 flake。
+
+## NixOS 运行包
+
+在本仓库构建：
+
+```bash
+nix build .#minigames
+SHTECHCRAFT_ROOT=/home/mc/shtechcraft-server ./result/bin/minigames-check
+```
+
+目前支持 `x86_64-linux`。Nix 用本仓库的 `Cargo.lock` 从 Rust 源码构建 Scheduler，不取游戏仓的 Git LFS 二进制；不要从 Nix store 单独拷走二进制，运行时依赖在同一份 Nix 闭包中。
+包提供 Scheduler、Host Agent、Java 21/25、PostgreSQL 客户端及运维工具，入口为 `minigames-start`、`minigames-stop`、`minigames-update`、`minigames-check`、`scheduler` 和 `server-scheduler`。
+
+`SHTECHCRAFT_ROOT` 必须指向含 `scripts/operator.sh` 的可写游戏部署目录；未设置时使用当前目录。运行包不包含游戏配置、资源、凭据、缓存或存档，也不安装开机服务。
+
+本仓库的 **Package NixOS** Action 手动触发并提供下载制品，不自动部署。下载后，在目标 x86_64 NixOS 上校验并导入闭包：
+
+```bash
+set -o pipefail
+sha256sum -c SHA256SUMS
+zstd -dc minigames-nixos-x86_64-linux.nar.zst | sudo nix-store --import
+sudo install -d -m 0755 /var/lib/minigames-package
+sudo nix-store --add-root /var/lib/minigames-package/current --realise "$(cat store-path.txt)"
+```
+
+导入不停止服务。在维护窗口以原游戏服务账号使用同一个 `SHTECHCRAFT_ROOT`，先正常停服，再用新包启动。保持原目录及其 `saves/`、`cache/`、`database/` 和配置文件；正常重启不搬迁数据。已有数据库发布缓存时可运行 `minigames-check`；尚未准备过已批准的数据库版本时，由 `minigames-start` 首次准备。
+
+## Host Agent（Production）
+
+Host Agent 用运行包的入口启动，确保它触发的游戏更新也使用包内 Scheduler 和工具：
+
+```bash
+/var/lib/minigames-package/current/bin/server-scheduler host-agent --config /srv/shtechcraft/host-agent.json
+```
+
+最小配置如下；`listen_port` 缺省为 `25580`：
+
+```json
+{
+  "listen_port": 25580,
+  "token": "replace-with-a-host-token-of-at-least-32-characters",
+  "prod_root": "/srv/shtechcraft/prod"
+}
+```
+
+服务只监听 `127.0.0.1`，所有 `/v1/` 请求都要求
+`Authorization: Bearer <host token>`。它提供 Production 状态、日志与更新接口。
+状态聚合 Scheduler 的 `/health`、`/admin/v1/servers`、`/admin/v1/players` 和
+`state/update.json`。存在 `state/release-mode` 时，`release_mode` 为 `postgresql`，
+`applied_revision` 读取 `state/db-release.json` 的 `id`，`git_head` 为 `null`；
+否则 `release_mode` 为 `git`，`applied_revision` 读取
+`update.applied_git_sha`，`git_head` 表示 checkout 当前提交。
+
+`POST /v1/prod/update` 接受可选的 UUID `expected_revision`，PostgreSQL 模式下转交
+`server.sh update --expected-release <uuid>`。该模式拒绝 `force`，也不会回退到 Git；
+Git 模式仍接受 `force` 与 `no_pull`，并拒绝 `expected_revision`。

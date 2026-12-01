@@ -78,7 +78,7 @@ Velocity 上的 ViaVersion 请使用 **5.11.0 或兼容的更新正式版**。�
     └── external-servers.json     # 所有外服的聚合配置
 ```
 
-本次路径变更需要替换并完整重启 Scheduler，使新程序加载。原 `minecraft.nix` 在检测到已有 Scheduler 时只打印 `Scheduler is already running` 后退出，因此仅重复启动该 Nix 文件不会替换旧进程。后续只修改外服条目时，在大厅执行 `/vote reload` 并重新打开 `/solo` 即可，无需为条目修改重启 Scheduler。
+本次路径变更需要使用新版 Scheduler 并完整重启；重复执行 `start` 不会替换已运行的进程。后续仅修改外服条目时，在大厅执行 `/vote reload` 并重新打开 `/solo`，无需重启 Scheduler。
 
 示例使用 `survival.talexck.com:25565`，**25565 是默认端口假设，未探测远程实际端口**。若原连接依赖 DNS SRV 或非默认端口，请填写实际后端 `host:port`；本功能不执行 SRV 解析。
 

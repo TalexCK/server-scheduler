@@ -1,5 +1,6 @@
 use std::{
   collections::{BTreeSet, HashMap, HashSet, VecDeque},
+  ffi::OsString,
   io,
   path::{Path, PathBuf},
   process::Stdio,
@@ -1120,7 +1121,7 @@ impl InstanceManager {
         return Err(error);
       }
     };
-    let mut command = create_process_command(&pinned, &prepared);
+    let mut command = create_process_command(&pinned, &prepared, || std::env::var_os("SECRET_SALT"));
     let mut child = match spawn_instance_process(&mut command, &prepared).await {
       Ok(child) => child,
       Err(error) => {
@@ -1402,6 +1403,7 @@ impl InstanceManager {
     }
     Ok(instance.info.read().await.clone())
   }
+
 
   pub async fn restart(&self, server_id: &str) -> Result<InstanceInfo, ManagerError> {
     // Restarting the proxy can disconnect the caller. Keep the reservation and
@@ -2192,7 +2194,11 @@ impl LogBuffer {
   }
 }
 
-fn create_process_command(config: &LoadedConfig, prepared: &PreparedInstance) -> Command {
+fn create_process_command(
+  config: &LoadedConfig,
+  prepared: &PreparedInstance,
+  secret_salt: impl FnOnce() -> Option<OsString>,
+) -> Command {
   let mut command = Command::new(&prepared.java_bin);
   command
     .current_dir(&prepared.work_dir)
@@ -2227,6 +2233,11 @@ fn create_process_command(config: &LoadedConfig, prepared: &PreparedInstance) ->
     .arg("-Dfile.encoding=UTF-8")
     .arg("-jar")
     .arg(&prepared.server_jar);
+  if prepared.server_id == "Lobby"
+    && let Some(salt) = secret_salt()
+  {
+    command.env("SECRET_SALT", salt);
+  }
   if prepared.definition.nogui {
     command.arg("nogui");
   }
@@ -4497,13 +4508,25 @@ mod tests {
     let manager = InstanceManager::new(config.clone());
     let prepared = layout::prepare(&config, "game", port).await.unwrap();
     let log_buffer = open_instance_log(&prepared).await.unwrap();
-    let mut command = create_process_command(&config, &prepared);
+    let mut command = create_process_command(&config, &prepared, || None);
     assert!(
       !command
         .as_std()
         .get_envs()
         .any(|(key, _)| { key == "SCHEDULER_LEADERBOARD_ENABLED" })
     );
+    let salt = |prepared: &PreparedInstance| {
+      create_process_command(&config, prepared, || Some("test-private-salt".into()))
+        .as_std()
+        .get_envs()
+        .any(|(key, value)| {
+          key == "SECRET_SALT" && value.is_some_and(|value| value == "test-private-salt")
+        })
+    };
+    let mut lobby = prepared_instance(root.to_owned(), root.join("lobby.log"), root.join("java"));
+    lobby.server_id = "Lobby".into();
+    assert!(salt(&lobby));
+    assert!(!salt(&prepared));
     let mut child = spawn_instance_process(&mut command, &prepared)
       .await
       .unwrap();
