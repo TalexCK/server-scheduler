@@ -670,7 +670,7 @@ SHTECHCRAFT_ROOT=/home/mc/shtechcraft-server ./result/bin/minigames-check
 ```
 
 目前支持 `x86_64-linux` 和 `aarch64-linux`。Nix 用本仓库的 `Cargo.lock` 从 Rust 源码构建 Scheduler，不取游戏仓的 Git LFS 二进制；不要从 Nix store 单独拷走二进制，运行时依赖在同一份 Nix 闭包中。
-包提供 Scheduler、Host Agent、Java 21/25、PostgreSQL 客户端及运维工具，入口为 `minigames-start`、`minigames-stop`、`minigames-update`、`minigames-check`、`scheduler` 和 `server-scheduler`。
+包提供 Scheduler、Host Agent、Java 21/25 和运维工具。发布查询使用随包提供的纯 Python 连接驱动；包不包含 PostgreSQL 服务端、`psql` 或 `libpq`。入口为 `minigames-start`、`minigames-stop`、`minigames-update`、`minigames-check`、`scheduler` 和 `server-scheduler`。
 
 `SHTECHCRAFT_ROOT` 必须指向含 `scripts/operator.sh` 的可写游戏部署目录；未设置时使用当前目录。运行包不包含游戏配置、资源、凭据、缓存或存档，也不安装开机服务。
 
@@ -714,7 +714,7 @@ SSH 专用账户应设 `AllowTcpForwarding local`、`PermitOpen 127.0.0.1:10864`
 私钥文件只允许 root 读取，用带引号的绝对路径，不用 Nix 路径字面量或 `builtins.readFile`。
 systemd 通过 `LoadCredential` 注入私钥，隧道只监听 `127.0.0.1:15432`，断线自动重连。
 隧道独立于 Scheduler，`minigames-stop` 或 `minigames-update` 不会关闭它。验证时先看
-`systemctl status minigames-postgres-tunnel`，再通过隧道执行 `psql` 查询；服务在运行不代表远端数据库已就绪。
+`systemctl status minigames-postgres-tunnel`；再用发布账号验证数据库能查询，服务在运行不代表远端数据库已就绪。
 
 部署根的 `config.json` 设 `postgresql.mode = "managed"`。`MINIGAMES_POSTGRES_URL_FILE`
 写入 `postgresql://<插件账号>:<密码>@127.0.0.1:15432/postgres?sslmode=disable`；

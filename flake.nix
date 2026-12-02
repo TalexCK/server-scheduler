@@ -11,7 +11,7 @@
           pkgs = import nixpkgs { inherit system; };
           java21 = pkgs.temurin-jre-bin-21;
           java25 = pkgs.temurin-jre-bin-25;
-          postgres = pkgs.postgresql_18;
+          python = pkgs.python3.withPackages (ps: [ ps.pg8000 ]);
           scheduler = pkgs.rustPlatform.buildRustPackage {
             pname = "server-scheduler";
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
@@ -21,11 +21,10 @@
             # The Linux CI tests the full binary; packaging verifies its installed entry points.
             doCheck = false;
           };
-          runtimeInputs = with pkgs; [ bash coreutils gnugrep jq curl git git-lfs openssh python3 zstd postgres java21 java25 ];
+          runtimeInputs = with pkgs; [ bash coreutils gnugrep jq curl git git-lfs openssh python zstd java21 java25 ];
           runtime = ''
             export SHTECHCRAFT_ROOT="''${SHTECHCRAFT_ROOT:-$PWD}"
             export SHTECHCRAFT_RUNTIME_READY=1
-            export SHTECHCRAFT_POSTGRES_HOME="${postgres}"
             export SHTECHCRAFT_JAVA21_HOME="${java21.home or java21}"
             export SHTECHCRAFT_JAVA25_HOME="${java25.home or java25}"
             export SHTECHCRAFT_SCHEDULER_BINARY="${scheduler}/bin/server-scheduler"
