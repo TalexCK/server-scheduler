@@ -669,12 +669,12 @@ nix build .#minigames
 SHTECHCRAFT_ROOT=/home/mc/shtechcraft-server ./result/bin/minigames-check
 ```
 
-目前支持 `x86_64-linux`。Nix 用本仓库的 `Cargo.lock` 从 Rust 源码构建 Scheduler，不取游戏仓的 Git LFS 二进制；不要从 Nix store 单独拷走二进制，运行时依赖在同一份 Nix 闭包中。
+目前支持 `x86_64-linux` 和 `aarch64-linux`。Nix 用本仓库的 `Cargo.lock` 从 Rust 源码构建 Scheduler，不取游戏仓的 Git LFS 二进制；不要从 Nix store 单独拷走二进制，运行时依赖在同一份 Nix 闭包中。
 包提供 Scheduler、Host Agent、Java 21/25、PostgreSQL 客户端及运维工具，入口为 `minigames-start`、`minigames-stop`、`minigames-update`、`minigames-check`、`scheduler` 和 `server-scheduler`。
 
 `SHTECHCRAFT_ROOT` 必须指向含 `scripts/operator.sh` 的可写游戏部署目录；未设置时使用当前目录。运行包不包含游戏配置、资源、凭据、缓存或存档，也不安装开机服务。
 
-本仓库的 **Package NixOS** Action 手动触发并提供下载制品，不自动部署。下载后，在目标 x86_64 NixOS 上校验并导入闭包：
+本仓库的 **Package NixOS** Action 继续为 `x86_64-linux` 手动构建并提供下载制品，不自动部署。下载后，在目标 x86_64 NixOS 上校验并导入闭包：
 
 ```bash
 set -o pipefail
@@ -685,6 +685,41 @@ sudo nix-store --add-root /var/lib/minigames-package/current --realise "$(cat st
 ```
 
 导入不停止服务。在维护窗口以原游戏服务账号使用同一个 `SHTECHCRAFT_ROOT`，先正常停服，再用新包启动。保持原目录及其 `saves/`、`cache/`、`database/` 和配置文件；正常重启不搬迁数据。已有数据库发布缓存时可运行 `minigames-check`；尚未准备过已批准的数据库版本时，由 `minigames-start` 首次准备。
+
+### 托管 PostgreSQL：SSH 隧道
+
+在 NixOS 主机配置中导入本仓库的 `nixosModules.postgresTunnel`，例如：
+
+```nix
+{
+  imports = [ inputs.server-scheduler.nixosModules.postgresTunnel ];
+  services.minigames.postgresTunnel = {
+    enable = true;
+    sshHost = "db.example.com";
+    sshPort = 22;
+    sshUser = "minigames-tunnel";
+    identityFile = "/run/secrets/minigames-pg-ssh";
+    knownHostsFile = "/etc/minigames/postgres-known-hosts";
+    localPort = 15432;
+    remotePort = 10864;
+  };
+}
+```
+
+云主机把 PostgreSQL 的 `10864` 只绑定到 `127.0.0.1`，防火墙不对公网开放该端口。
+SSH 专用账户应设 `AllowTcpForwarding local`、`PermitOpen 127.0.0.1:10864`、`MaxSessions 0`，
+只接受专用公钥，不给 shell 或 sudo。将经可信渠道核对的 SSH 主机公钥写入 `known_hosts`：
+默认端口用 `db.example.com`，其它端口用 `[db.example.com]:端口`。
+
+私钥文件只允许 root 读取，用带引号的绝对路径，不用 Nix 路径字面量或 `builtins.readFile`。
+systemd 通过 `LoadCredential` 注入私钥，隧道只监听 `127.0.0.1:15432`，断线自动重连。
+隧道独立于 Scheduler，`minigames-stop` 或 `minigames-update` 不会关闭它。验证时先看
+`systemctl status minigames-postgres-tunnel`，再通过隧道执行 `psql` 查询；服务在运行不代表远端数据库已就绪。
+
+部署根的 `config.json` 设 `postgresql.mode = "managed"`。`MINIGAMES_POSTGRES_URL_FILE`
+写入 `postgresql://<插件账号>:<密码>@127.0.0.1:15432/postgres?sslmode=disable`；
+各插件按现有配置选择自己的库。发布库 `MINIGAMES_RELEASE_DB_URL_FILE` 使用同一回环端口，但用独立角色和发布库名。
+`sslmode=disable` 仅针对回环段，跨主机流量由 SSH 加密。
 
 ## Host Agent（Production）
 

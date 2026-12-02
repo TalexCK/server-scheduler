@@ -55,7 +55,7 @@ fn signed(
 ) -> Result<(reqwest::Url, reqwest::header::HeaderMap)> {
   validate_key(key)?;
   validate_sha256(payload_hash)?;
-  let object_path = format!("/{}", encode_key(key));
+  let object_path = format!("/shtechcraft/{}", encode_key(key));
   let mut url = reqwest::Url::parse(&config.endpoint)?;
   let canonical_uri = if config.force_path_style {
     format!("/{}{}", encode(&config.bucket), object_path)
@@ -171,7 +171,7 @@ mod tests {
       signed(&config, "GET", "cas/sha256/ab/a b.jar", EMPTY_SHA256, now).unwrap();
     assert_eq!(
       url.as_str(),
-      "https://s3.example.com/packs/cas/sha256/ab/a%20b.jar"
+      "https://s3.example.com/packs/shtechcraft/cas/sha256/ab/a%20b.jar"
     );
     assert_eq!(
       first[reqwest::header::AUTHORIZATION],
@@ -182,7 +182,7 @@ mod tests {
       first[reqwest::header::AUTHORIZATION]
         .to_str()
         .unwrap()
-        .ends_with("Signature=f4123131e1530add4005df05c9fdc12ea10db7c93e5d170044c1147bb0f86a32")
+        .ends_with("Signature=a7511dc99404fa01940375c0c2b425f5100f7e318e20335355c074aa78c2dc7a")
     );
     assert!(validate_key("a//b").is_err());
   }
