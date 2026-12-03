@@ -13,6 +13,7 @@ pub(crate) struct Postgres {
     pub port: u16,
     pub username: String,
     pub password: String,
+    pub ssh: Option<crate::postgres_tunnel::Spec>,
 }
 
 pub(crate) struct Staged {
@@ -181,6 +182,9 @@ impl Web {
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
     if !matches!(manifest.postgres.host.as_str(), "127.0.0.1" | "localhost" | "::1") {
         return Err(err("game PostgreSQL requires a trusted loopback tunnel"));
+    }
+    if let Some(ssh) = &manifest.postgres.ssh {
+        ssh.validate(&manifest.postgres.host, manifest.postgres.port)?;
     }
     let version: Vec<_> = manifest.version.split('.').collect();
     if version.len() != 3 || version.iter().any(|part| part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit())) {
@@ -495,7 +499,7 @@ mod tests {
                 size: 3,
                 object_key: String::new(),
             })]),
-            postgres: Postgres { host: "db".into(), port: 5432, username: "u".into(), password: "p".into() },
+            postgres: Postgres { host: "db".into(), port: 5432, username: "u".into(), password: "p".into(), ssh: None },
             secret_salt: None,
         };
         let targets = BTreeMap::from([("depend/core.jar".into(), object)]);

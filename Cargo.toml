@@ -25,5 +25,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
 zstd = "0.13"
 
-[dev-dependencies]
 tempfile = "3.20"

@@ -196,7 +196,8 @@ async fn apply_release(root: &Path, expected: Option<Uuid>, start: bool, status:
   let staged = web_release::stage(root, expected).await.map_err(io::Error::other)?;
   let applied = Applied { id: staged.id, version: staged.version.clone() };
   status.revision = Some(staged.id.to_string());
-  let value = generated_config(root, &staged, old.as_ref())?;
+  let mut value = generated_config(root, &staged, old.as_ref())?;
+  value.postgresql.ssh = staged.postgres.ssh.clone();
   let bytes = serde_json::to_vec(&value)?;
   let salt = staged.secret_salt.as_deref().map(str::as_bytes);
   if running && old_bytes.as_deref() == Some(&bytes) && old_salt.as_deref() == salt
@@ -207,7 +208,8 @@ async fn apply_release(root: &Path, expected: Option<Uuid>, start: bool, status:
 
   // Build in a release-specific cache. The running daemon continues to use its old cache.
   let prepare = value.paths.resources.join("prepare-config.json");
-  write_private(&prepare, &bytes)?;
+  let public_prepare = if value.postgresql.ssh.take().is_some() { Some(serde_json::to_vec(&value)?) } else { None };
+  write_private(&prepare, public_prepare.as_deref().unwrap_or(&bytes))?;
   let preparation = async {
     let config = Arc::new(LoadedConfig::load(&prepare).await?);
     let mut source = (*config).clone();

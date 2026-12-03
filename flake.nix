@@ -25,6 +25,7 @@
             export SHTECHCRAFT_ROOT="''${SHTECHCRAFT_ROOT:-$PWD}"
             export SHTECHCRAFT_JAVA21_HOME="${java21.home or java21}"
             export SHTECHCRAFT_JAVA25_HOME="${java25.home or java25}"
+            export SHTECHCRAFT_SSH="${pkgs.openssh}/bin/ssh"
           '';
           nameFor = command: if command == "scheduler" then "scheduler" else "minigames-${command}";
           commands = pkgs.lib.genAttrs [ "start" "stop" "update" "check" "scheduler" ] (command:
