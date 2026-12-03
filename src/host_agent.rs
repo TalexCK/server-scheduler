@@ -141,6 +141,17 @@ async fn prod_update(State(state): State<AppState>, Json(body): Json<UpdateReque
   if !database && body.expected_revision.is_some() {
     return Err(ApiError::bad_request("expected_revision is only supported in PostgreSQL release mode"));
   }
+  if crate::managed::is_managed(&state.config.prod_root) {
+    if body.no_pull { return Err(ApiError::bad_request("no_pull is not supported for Web releases")); }
+    let mut request = state.client.post(format!("http://127.0.0.1:{PROD_API_PORT}/admin/v1/resources/update"))
+      .bearer_auth(scheduler_token(&state).await?);
+    if let Some(id) = body.expected_revision { request = request.query(&[("expected_revision", id)]); }
+    let update = response_json(request.send().await.map_err(ApiError::bad_gateway)?).await?;
+    if update.get("phase").and_then(Value::as_str) == Some("failed") {
+      return Err(ApiError::bad_gateway("scheduler could not launch the Web release update"));
+    }
+    return Ok(Json(update));
+  }
   let mut command = Command::new(state.config.prod_root.join("server.sh"));
   command.current_dir(&state.config.prod_root).arg("update");
   if body.force { command.arg("--force"); }
@@ -182,7 +193,9 @@ async fn response_json(response: reqwest::Response) -> Result<Value, ApiError> {
 }
 
 async fn scheduler_token(state: &AppState) -> Result<String, ApiError> {
-  let value = read_json(state.config.prod_root.join("config.json")).await.map_err(ApiError::internal)?;
+  let root = &state.config.prod_root;
+  let path = if postgresql_mode(root) { root.join("database/runtime-config.json") } else { root.join("config.json") };
+  let value = read_json(path).await.map_err(ApiError::internal)?;
   value
     .pointer("/api/token")
     .and_then(Value::as_str)

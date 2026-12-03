@@ -28,17 +28,17 @@ jobs:
           "$package/bin/server-scheduler" host-agent --help
           project=$(mktemp -d)
           trap 'rm -rf "$project"' EXIT
-          mkdir -p "$project/scripts"
-          cat > "$project/scripts/operator.sh" <<'SH'
-          set -euo pipefail
-          test "$1" = check
-          test "$SHTECHCRAFT_RUNTIME_READY" = 1
-          test -x "$SHTECHCRAFT_JAVA21_HOME/bin/java"
-          test -x "$SHTECHCRAFT_JAVA25_HOME/bin/java"
-          python3 -c 'from pg8000.native import Connection'
-          "$SHTECHCRAFT_SCHEDULER_BINARY" --version
-          SH
-          SHTECHCRAFT_ROOT="$project" "$package/bin/minigames-check"
+          export SHTECHCRAFT_ROOT="$project"
+          mkdir "$project/saves"
+          for name in start stop update check; do
+            "$package/bin/minigames-$name" --help
+          done
+          if "$package/bin/minigames-start" >"$project/start.log" 2>&1; then
+            echo "Unexpected startup without a Web release URL" >&2
+            exit 1
+          fi
+          grep -F SCHEDULER_WEB_URL "$project/start.log"
+          test ! -e "$project/scripts"
           closure=$(nix-store --query --requisites "$package")
           if grep -Eq -- '-(postgresql|libpq)-[0-9]' <<< "$closure"; then
             echo "PostgreSQL binaries or libpq leaked into the runtime closure" >&2

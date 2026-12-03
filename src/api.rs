@@ -127,8 +127,13 @@ pub fn router(state: ApiState) -> Router {
     .with_state(state)
 }
 
-async fn resource_update(State(state): State<ApiState>) -> Json<crate::resources::UpdateStatus> {
-  Json(state.manager.resources.start().await)
+#[derive(Deserialize)]
+struct ResourceUpdate {
+  expected_revision: Option<uuid::Uuid>,
+}
+
+async fn resource_update(State(state): State<ApiState>, Query(input): Query<ResourceUpdate>) -> Json<crate::resources::UpdateStatus> {
+  Json(state.manager.resources.start(input.expected_revision).await)
 }
 async fn resource_update_status(
   State(state): State<ApiState>,
@@ -142,7 +147,7 @@ fn format_update(status: &crate::resources::UpdateStatus) -> String {
   )
 }
 async fn resource_update_bridge(State(state): State<ApiState>) -> String {
-  format_update(&state.manager.resources.start().await)
+  format_update(&state.manager.resources.start(None).await)
 }
 async fn resource_update_status_bridge(State(state): State<ApiState>) -> String {
   state

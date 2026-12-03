@@ -2227,6 +2227,9 @@ fn create_process_command(
         .to_string(),
     )
     .envs(&prepared.environment)
+    .env_remove("SCHEDULER_WEB_KEY")
+    .env_remove("SCHEDULER_WEB_KEY_FILE")
+    .env_remove("SECRET_SALT")
     .arg(format!("-Xms{}M", prepared.definition.memory.initial_mib))
     .arg(format!("-Xmx{}M", prepared.definition.memory.maximum_mib))
     .args(&prepared.definition.jvm_args)
@@ -2617,7 +2620,7 @@ fn validate_solo_roster(
   Ok(())
 }
 
-fn required_server(definition: &crate::config::ServerDefinition) -> bool {
+pub(crate) fn required_server(definition: &crate::config::ServerDefinition) -> bool {
   definition.autostart
     || definition.gamevoting.as_ref().is_some_and(|game| {
       game.solo && game.solo_mode == SoloMode::Shared && game.solo_startup == SoloStartup::Always

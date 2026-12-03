@@ -666,13 +666,16 @@ Paper 更新阶段提前准备 Minecraft/运行依赖；旧运行缓存不会覆
 
 ```bash
 nix build .#minigames
-SHTECHCRAFT_ROOT=/home/mc/shtechcraft-server ./result/bin/minigames-check
+SHTECHCRAFT_ROOT=/home/mc/shtechcraft-server \
+SCHEDULER_WEB_URL=https://minigames.example.org \
+SCHEDULER_WEB_KEY_FILE=/run/credentials/minigames-web.key \
+./result/bin/minigames-start
 ```
 
 目前支持 `x86_64-linux` 和 `aarch64-linux`。Nix 用本仓库的 `Cargo.lock` 从 Rust 源码构建 Scheduler，不取游戏仓的 Git LFS 二进制；不要从 Nix store 单独拷走二进制，运行时依赖在同一份 Nix 闭包中。
-包提供 Scheduler、Host Agent、Java 21/25 和运维工具。发布查询使用随包提供的纯 Python 连接驱动；包不包含 PostgreSQL 服务端、`psql` 或 `libpq`。入口为 `minigames-start`、`minigames-stop`、`minigames-update`、`minigames-check`、`scheduler` 和 `server-scheduler`。
+包提供 Scheduler、Host Agent 和 Java 21/25，不包含 PostgreSQL 服务端、`psql` 或 `libpq`。`minigames-start`、`minigames-stop`、`minigames-update`、`minigames-check`、`scheduler` 直接调用 Rust，不再调用游戏仓的 `scripts/operator.sh`。
 
-`SHTECHCRAFT_ROOT` 必须指向含 `scripts/operator.sh` 的可写游戏部署目录；未设置时使用当前目录。运行包不包含游戏配置、资源、凭据、缓存或存档，也不安装开机服务。
+`SHTECHCRAFT_ROOT` 指向可写游戏目录（缺省为当前目录）。保留其中的 `saves/`；配置和资源由 Web 与 OSS 下载，凭据和数据不打入包。Web 配同一个 `SCHEDULER_API_KEY`，及游戏宿主机回环隧道上的 `SCHEDULER_POSTGRES_URL`；机器密钥文件必须为 `0600`。`SCHEDULER_WEB_KEY` 仅作为不用文件时的替代。
 
 本仓库的 **Package NixOS** Action 继续为 `x86_64-linux` 手动构建并提供下载制品，不自动部署。下载后，在目标 x86_64 NixOS 上校验并导入闭包：
 
@@ -684,7 +687,7 @@ sudo install -d -m 0755 /var/lib/minigames-package
 sudo nix-store --add-root /var/lib/minigames-package/current --realise "$(cat store-path.txt)"
 ```
 
-导入不停止服务。在维护窗口以原游戏服务账号使用同一个 `SHTECHCRAFT_ROOT`，先正常停服，再用新包启动。保持原目录及其 `saves/`、`cache/`、`database/` 和配置文件；正常重启不搬迁数据。已有数据库发布缓存时可运行 `minigames-check`；尚未准备过已批准的数据库版本时，由 `minigames-start` 首次准备。
+导入不停止服务。在维护窗口以原游戏账号正常停服，再用新包启动。首次启动获取已批准发布，保留同一目录的 `saves/`。`minigames-update` 及游戏内 `/network update` 在新缓存准备完成且空服后切换发布；失败时保持或恢复之前的发布。`minigames-check` 显示最近一次准备完成的版本。运行包不会安装开机服务。
 
 ### 托管 PostgreSQL：SSH 隧道
 
@@ -714,12 +717,9 @@ SSH 专用账户应设 `AllowTcpForwarding local`、`PermitOpen 127.0.0.1:10864`
 私钥文件只允许 root 读取，用带引号的绝对路径，不用 Nix 路径字面量或 `builtins.readFile`。
 systemd 通过 `LoadCredential` 注入私钥，隧道只监听 `127.0.0.1:15432`，断线自动重连。
 隧道独立于 Scheduler，`minigames-stop` 或 `minigames-update` 不会关闭它。验证时先看
-`systemctl status minigames-postgres-tunnel`；再用发布账号验证数据库能查询，服务在运行不代表远端数据库已就绪。
+`systemctl status minigames-postgres-tunnel`；再验证云 PostgreSQL 连接，服务在运行不代表远端数据库已就绪。
 
-部署根的 `config.json` 设 `postgresql.mode = "managed"`。`MINIGAMES_POSTGRES_URL_FILE`
-写入 `postgresql://<插件账号>:<密码>@127.0.0.1:15432/postgres?sslmode=disable`；
-各插件按现有配置选择自己的库。发布库 `MINIGAMES_RELEASE_DB_URL_FILE` 使用同一回环端口，但用独立角色和发布库名。
-`sslmode=disable` 仅针对回环段，跨主机流量由 SSH 加密。
+Web 给 Scheduler 提供的 `SCHEDULER_POSTGRES_URL` 使用回环端口，各插件按配置选择库。游戏机不会直连发布数据库。`sslmode=disable` 只用于回环段，跨主机流量仍由 SSH 加密。
 
 ## Host Agent（Production）
 
@@ -747,6 +747,4 @@ Host Agent 用运行包的入口启动，确保它触发的游戏更新也使用
 否则 `release_mode` 为 `git`，`applied_revision` 读取
 `update.applied_git_sha`，`git_head` 表示 checkout 当前提交。
 
-`POST /v1/prod/update` 接受可选的 UUID `expected_revision`，PostgreSQL 模式下转交
-`server.sh update --expected-release <uuid>`。该模式拒绝 `force`，也不会回退到 Git；
-Git 模式仍接受 `force` 与 `no_pull`，并拒绝 `expected_revision`。
+`POST /v1/prod/update` 接受可选的已批准 UUID `expected_revision`。新版 Web 发布由 Host Agent 转发给正在运行的 Scheduler，再由 Scheduler 启动独立更新进程；拒绝 `force` 和 `no_pull`。未迁移的旧目录仍按原 `server.sh` 约定运行。

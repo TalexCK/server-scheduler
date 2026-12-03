@@ -7,6 +7,7 @@ mod dependency_cache;
 mod deployment;
 mod host_agent;
 mod layout;
+mod managed;
 mod manager;
 mod network;
 mod oss;
@@ -14,6 +15,7 @@ mod protocol;
 mod resources;
 mod runtime;
 mod solo;
+mod web_release;
 mod world_store;
 
 use std::{
@@ -51,6 +53,11 @@ struct Arguments {
 enum SchedulerCommand {
   /// Run the host lifecycle and authenticated proxy service.
   HostAgent,
+  /// Start, stop and update an approved release from the Web.
+  Deployment {
+    #[command(subcommand)]
+    command: managed::Command,
+  },
   Start {
     server_id: Option<String>,
     #[arg(long = "player", alias = "players", value_delimiter = ',', num_args = 1..)]
@@ -96,13 +103,14 @@ enum SchedulerCommand {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
   let arguments = Arguments::parse();
-  match &arguments.command {
+  let command = match arguments.command {
     SchedulerCommand::HostAgent => return host_agent::run(arguments.config).await,
-    _ => {}
-  }
+    SchedulerCommand::Deployment { command } => return managed::run(command).await,
+    command => command,
+  };
   let config = Arc::new(LoadedConfig::load(&arguments.config).await?);
-  match arguments.command {
-    SchedulerCommand::HostAgent => unreachable!(),
+  match command {
+    SchedulerCommand::HostAgent | SchedulerCommand::Deployment { .. } => unreachable!(),
     SchedulerCommand::Start { server_id, players } => match server_id {
       Some(server_id) => {
         let value = SchedulerClient::new(&config)?
@@ -243,6 +251,10 @@ async fn run_daemon(config: Arc<LoadedConfig>) -> Result<(), Box<dyn std::error:
 }
 
 async fn start_background(config: &LoadedConfig) -> Result<(), Box<dyn std::error::Error>> {
+  start_background_with_salt(config, None).await
+}
+
+async fn start_background_with_salt(config: &LoadedConfig, salt: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
   let client = SchedulerClient::new(config)?;
   if client.healthy().await {
     return Err(
@@ -270,6 +282,7 @@ async fn start_background(config: &LoadedConfig) -> Result<(), Box<dyn std::erro
     .stdin(Stdio::null())
     .stdout(Stdio::from(stdout))
     .stderr(Stdio::from(stderr));
+  if let Some(salt) = salt { command.env("SECRET_SALT", salt); }
   #[cfg(unix)]
   {
     use std::os::unix::process::CommandExt;
@@ -290,12 +303,19 @@ async fn start_background(config: &LoadedConfig) -> Result<(), Box<dyn std::erro
     return Err(error.into());
   }
   for _ in 0..100 {
+    if child.try_wait()?.is_some() {
+      let _ = fs::remove_file(&pid_path);
+      return Err(io::Error::other(format!("scheduler exited during start; inspect {}", log_path.display())).into());
+    }
     if client.healthy().await {
       println!("scheduler started with PID {}", child.id());
       return Ok(());
     }
     sleep(Duration::from_millis(100)).await;
   }
+  let _ = child.kill();
+  let _ = child.wait();
+  let _ = fs::remove_file(&pid_path);
   Err(
     io::Error::new(
       io::ErrorKind::TimedOut,

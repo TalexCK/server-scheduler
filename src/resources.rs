@@ -148,10 +148,10 @@ impl Updater {
     }
   }
   pub async fn status(&self) -> Option<UpdateStatus> {
-    let path = self
-      .config
-      .resolve(&self.config.value.paths.manifests)
-      .join("state/update.json");
+    let root = crate::managed::runtime_root(&self.config)
+      .map(Path::to_path_buf)
+      .unwrap_or_else(|| self.config.resolve(&self.config.value.paths.manifests));
+    let path = root.join("state/update.json");
     if let Ok(bytes) = tokio::fs::read(&path).await {
       if let Ok(mut status) = serde_json::from_slice::<UpdateStatus>(&bytes) {
         if status.phase == "queued" {
@@ -182,7 +182,7 @@ impl Updater {
     }
     self.status.lock().await.clone()
   }
-  pub async fn start(&self) -> UpdateStatus {
+  pub async fn start(&self, expected_revision: Option<Uuid>) -> UpdateStatus {
     if let Some(current) = self
       .status()
       .await
@@ -206,6 +206,9 @@ impl Updater {
     let task_state = self.status.clone();
     let task_id = next.id.clone();
     let result = (|| -> io::Result<()> {
+      if let Some(root) = crate::managed::runtime_root(&self.config) {
+        return crate::managed::spawn_update(root, expected_revision);
+      }
       let log_path = self
         .config
         .resolve(&self.config.value.paths.logs)
@@ -938,6 +941,7 @@ pub(crate) fn java_command(
   version: crate::config::JavaVersion,
 ) -> tokio::process::Command {
   let mut command = tokio::process::Command::new(config.java_bin(version));
+  command.env_remove("SCHEDULER_WEB_KEY").env_remove("SCHEDULER_WEB_KEY_FILE").env_remove("SECRET_SALT");
   if let Ok(proxy) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
     if let Ok(url) = reqwest::Url::parse(&proxy) {
       if matches!(url.scheme(), "http" | "https") {
@@ -1015,6 +1019,19 @@ async fn resolve_url(client: &reqwest::Client, source: &Source) -> Result<String
     } => {
       validate_id(project)?;
       validate_id(version)?;
+      if [project, version]
+        .iter()
+        .all(|id| id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        && filename.to_ascii_lowercase().ends_with(".jar")
+        && !filename.contains(['/', '\\'])
+        && !filename.chars().any(char::is_control)
+      {
+        let mut url = reqwest::Url::parse("https://cdn.modrinth.com")?;
+        url.path_segments_mut()
+          .expect("Modrinth CDN URL is hierarchical")
+          .extend(["data", project, "versions", version, filename]);
+        return Ok(url.into());
+      }
       let value: serde_json::Value = client
         .get(format!("https://api.modrinth.com/v2/version/{version}"))
         .send()
@@ -1693,6 +1710,16 @@ async fn resolve_file(client: &reqwest::Client, file: &ResourceFile) -> Result<R
 #[cfg(test)]
 pub(crate) mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn pinned_modrinth_jars_use_the_cdn_without_metadata_requests() {
+    let url = resolve_url(&reqwest::Client::new(), &Source::Modrinth {
+      project: "Abc12345".into(),
+      version: "Def12345".into(),
+      filename: "example #1.jar".into(),
+    }).await.unwrap();
+    assert_eq!(url, "https://cdn.modrinth.com/data/Abc12345/versions/Def12345/example%20%231.jar");
+  }
 
   #[cfg(unix)]
   async fn command_fixture(script: &str) -> (tempfile::TempDir, Updater, PathBuf) {

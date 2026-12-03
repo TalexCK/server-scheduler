@@ -46,7 +46,13 @@ pub async fn materialize(
   runtime_root: &Path,
 ) -> Result<(), WorldStoreError> {
   recover(persistent).await?;
-  ensure_directory(&persistent.root).await?;
+  match ensure_directory(&persistent.root).await {
+    Ok(()) => (),
+    Err(WorldStoreError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+      return Ok(());
+    }
+    Err(error) => return Err(error),
+  }
   for relative in &persistent.paths {
     let source = persistent.root.join(relative);
     if !try_exists(&source).await? {
@@ -524,6 +530,22 @@ mod tests {
       pending_recovery(&config, "survival").await.unwrap(),
       Some(recovery)
     );
+  }
+
+  #[tokio::test]
+  async fn an_uninitialized_persistent_world_can_start_and_save() {
+    let directory = tempfile::tempdir().unwrap();
+    let persistent = PersistentWorld {
+      id: "Lobby".into(),
+      root: directory.path().join("saves/shared/Lobby"),
+      paths: vec![PathBuf::from("world")],
+    };
+    let runtime = directory.path().join("runtime");
+    materialize(&persistent, &runtime).await.unwrap();
+    fs::create_dir_all(runtime.join("world")).await.unwrap();
+    fs::write(runtime.join("world/level.dat"), b"generated").await.unwrap();
+    persist(&persistent, &runtime).await.unwrap();
+    assert_eq!(fs::read(persistent.root.join("world/level.dat")).await.unwrap(), b"generated");
   }
 
   #[tokio::test]

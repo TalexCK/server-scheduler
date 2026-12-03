@@ -646,36 +646,35 @@ async fn transfer_contents(
 }
 
 async fn transfer_file(source: &Path, target: &Path, prefer_link: bool) -> Result<(), LayoutError> {
+  let failure = |source| LayoutError::Io { path: target.to_path_buf(), source };
+  match fs::remove_file(target).await {
+    Ok(()) => (),
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+    Err(error) => return Err(failure(error)),
+  }
   if prefer_link
-    && source
-      .extension()
-      .is_some_and(|ext| ext == "jar" || ext == "zip")
+    && source.extension().is_some_and(|ext| ext == "jar" || ext == "zip")
+    && fs::hard_link(source, target).await.is_ok()
   {
-    if fs::try_exists(target)
-      .await
-      .map_err(|error| LayoutError::Io {
-        path: target.to_path_buf(),
-        source: error,
-      })?
-    {
-      fs::remove_file(target)
-        .await
-        .map_err(|error| LayoutError::Io {
-          path: target.to_path_buf(),
-          source: error,
-        })?;
-    }
-    if fs::hard_link(source, target).await.is_ok() {
-      return Ok(());
+    return Ok(());
+  }
+  fs::copy(source, target).await.map_err(failure)?;
+  // Configs copied from the immutable release are writable only in this instance.
+  let mut permissions = fs::metadata(target).await.map_err(failure)?.permissions();
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    if permissions.mode() & 0o200 == 0 {
+      permissions.set_mode(permissions.mode() | 0o200);
+      fs::set_permissions(target, permissions).await.map_err(failure)?;
     }
   }
-  fs::copy(source, target)
-    .await
-    .map(|_| ())
-    .map_err(|error| LayoutError::Io {
-      path: target.to_path_buf(),
-      source: error,
-    })
+  #[cfg(not(unix))]
+  if permissions.readonly() {
+    permissions.set_readonly(false);
+    fs::set_permissions(target, permissions).await.map_err(failure)?;
+  }
+  Ok(())
 }
 
 async fn write_properties(
@@ -821,6 +820,22 @@ pub enum LayoutError {
 mod tests {
   use super::*;
   use crate::config::LoadedConfig;
+
+  #[tokio::test]
+  async fn immutable_release_configs_can_be_overlaid_and_rendered() {
+    let directory = tempfile::tempdir().unwrap();
+    let from = directory.path().join("velocity.seed");
+    let mounted = directory.path().join("velocity.toml");
+    fs::write(&from, b"bind = ${SERVER_PORT}").await.unwrap();
+    let mut permissions = fs::metadata(&from).await.unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&from, permissions).await.unwrap();
+    transfer_file(&from, &mounted, true).await.unwrap();
+    transfer_file(&from, &mounted, true).await.unwrap();
+    assert!(!fs::metadata(&mounted).await.unwrap().permissions().readonly());
+    fs::write(&mounted, b"bind = 25565").await.unwrap();
+    assert_eq!(fs::read(&from).await.unwrap(), b"bind = ${SERVER_PORT}");
+  }
 
   #[tokio::test]
   async fn version_resolution_prefers_combined_version() {
