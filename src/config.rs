@@ -76,7 +76,6 @@ pub enum PostgresMode {
   Managed,
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostgresConfig {
   #[serde(default)]
@@ -427,10 +426,9 @@ impl SchedulerConfig {
       }
       if oss.bucket.len() < 3
         || oss.bucket.len() > 63
-        || !oss
-          .bucket
-          .bytes()
-          .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.'))
+        || !oss.bucket.bytes().all(|byte| {
+          byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+        })
         || oss.bucket.starts_with('-')
         || oss.bucket.starts_with('.')
         || oss.bucket.ends_with('-')
@@ -469,11 +467,17 @@ impl PostgresConfig {
     }
     if let Some(ssh) = &self.ssh {
       if self.mode != PostgresMode::Managed {
-        return Err(ConfigError::Validation("PostgreSQL SSH is only supported in managed mode".into()));
+        return Err(ConfigError::Validation(
+          "PostgreSQL SSH is only supported in managed mode".into(),
+        ));
       }
-      ssh.validate(&self.host, self.port).map_err(|error| ConfigError::Validation(error.to_string()))?;
+      ssh
+        .validate(&self.host, self.port)
+        .map_err(|error| ConfigError::Validation(error.to_string()))?;
     }
-    if self.mode == PostgresMode::Local && !matches!(self.host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+    if self.mode == PostgresMode::Local
+      && !matches!(self.host.as_str(), "127.0.0.1" | "localhost" | "::1")
+    {
       return Err(ConfigError::Validation(
         "local PostgreSQL mode must use a loopback host".into(),
       ));
@@ -482,9 +486,10 @@ impl PostgresConfig {
       ConfigError::Validation("PostgreSQL username contains invalid characters".into())
     })?;
     if self.password.is_empty()
-      || !self.password.chars().all(|character| {
-        character.is_ascii_alphanumeric() || "._~!@#$%^&*+=-".contains(character)
-      })
+      || !self
+        .password
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || "._~!@#$%^&*+=-".contains(character))
     {
       return Err(ConfigError::Validation(
         "PostgreSQL password contains invalid characters".into(),
@@ -494,8 +499,9 @@ impl PostgresConfig {
   }
 }
 
-fn default_postgres_environment() -> String { "production".into() }
-
+fn default_postgres_environment() -> String {
+  "production".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1235,7 +1241,8 @@ mod tests {
     let local: PostgresConfig = serde_json::from_value(serde_json::json!({
       "home":"postgres", "host":"127.0.0.1", "port":5432,
       "username":"minigames", "password":"test-password"
-    })).unwrap();
+    }))
+    .unwrap();
     assert_eq!(local.mode, PostgresMode::Local);
     assert_eq!(local.environment, "production");
     assert!(local.validate().is_ok());

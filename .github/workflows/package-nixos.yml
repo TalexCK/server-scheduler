@@ -25,7 +25,6 @@ jobs:
         run: |
           package=$(cat package-path)
           "$package/bin/server-scheduler" --version
-          "$package/bin/server-scheduler" host-agent --help
           project=$(mktemp -d)
           trap 'rm -rf "$project"' EXIT
           export SHTECHCRAFT_ROOT="$project"

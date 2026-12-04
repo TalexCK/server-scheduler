@@ -67,8 +67,12 @@ impl SchedulerClient {
   }
 
   pub async fn players(&self) -> Result<Vec<crate::protocol::PlayerPresence>, ClientError> {
-    let response = self.client.get(format!("{}/admin/v1/players", self.base_url))
-      .bearer_auth(&self.token).send().await?;
+    let response = self
+      .client
+      .get(format!("{}/admin/v1/players", self.base_url))
+      .bearer_auth(&self.token)
+      .send()
+      .await?;
     decode(response).await
   }
 

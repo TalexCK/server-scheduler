@@ -9,7 +9,6 @@ type Result<T, E = OssError> = std::result::Result<T, E>;
 type HmacSha256 = Hmac<Sha256>;
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-
 pub(crate) async fn get_file(
   config: &OssConfig,
   key: &str,
@@ -17,8 +16,16 @@ pub(crate) async fn get_file(
   maximum_size: u64,
 ) -> Result<()> {
   let (url, headers) = signed(config, "GET", key, EMPTY_SHA256, Utc::now())?;
-  let mut response = client()?.get(url).headers(headers).send().await?.error_for_status()?;
-  if response.content_length().is_some_and(|size| size > maximum_size) {
+  let mut response = client()?
+    .get(url)
+    .headers(headers)
+    .send()
+    .await?
+    .error_for_status()?;
+  if response
+    .content_length()
+    .is_some_and(|size| size > maximum_size)
+  {
     return Err(io::Error::other("OSS object exceeds declared size limit").into());
   }
   let mut output = tokio::fs::File::create(path).await?;
@@ -76,13 +83,11 @@ fn signed(
   };
   let timestamp = now.format("%Y%m%dT%H%M%SZ").to_string();
   let date = now.format("%Y%m%d").to_string();
-  let canonical_headers = format!(
-    "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{timestamp}\n"
-  );
+  let canonical_headers =
+    format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{timestamp}\n");
   let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-  let canonical_request = format!(
-    "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-  );
+  let canonical_request =
+    format!("{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
   let scope = format!("{date}/{}/s3/aws4_request", config.region);
   let string_to_sign = format!(
     "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
@@ -117,7 +122,9 @@ fn validate_key(key: &str) -> Result<()> {
   if key.is_empty()
     || key.starts_with('/')
     || key.contains(['\\', '\r', '\n'])
-    || key.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+    || key
+      .split('/')
+      .any(|part| part.is_empty() || part == "." || part == "..")
   {
     return Err(io::Error::other("OSS object key must be a canonical relative path").into());
   }
@@ -125,7 +132,11 @@ fn validate_key(key: &str) -> Result<()> {
 }
 
 fn validate_sha256(value: &str) -> Result<()> {
-  if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
+  if value.len() != 64
+    || !value
+      .bytes()
+      .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+  {
     return Err(io::Error::other("SHA-256 must be 64 lowercase hexadecimal characters").into());
   }
   Ok(())
@@ -165,10 +176,8 @@ mod tests {
     let now = DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
       .unwrap()
       .to_utc();
-    let (url, first) =
-      signed(&config, "GET", "cas/sha256/ab/a b.jar", EMPTY_SHA256, now).unwrap();
-    let (_, second) =
-      signed(&config, "GET", "cas/sha256/ab/a b.jar", EMPTY_SHA256, now).unwrap();
+    let (url, first) = signed(&config, "GET", "cas/sha256/ab/a b.jar", EMPTY_SHA256, now).unwrap();
+    let (_, second) = signed(&config, "GET", "cas/sha256/ab/a b.jar", EMPTY_SHA256, now).unwrap();
     assert_eq!(
       url.as_str(),
       "https://s3.example.com/packs/shtechcraft/cas/sha256/ab/a%20b.jar"

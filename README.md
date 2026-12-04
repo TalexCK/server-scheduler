@@ -673,7 +673,7 @@ SCHEDULER_WEB_KEY_FILE=/run/credentials/minigames-web.key \
 ```
 
 目前支持 `x86_64-linux` 和 `aarch64-linux`。Nix 用本仓库的 `Cargo.lock` 从 Rust 源码构建 Scheduler，不取游戏仓的 Git LFS 二进制；不要从 Nix store 单独拷走二进制，运行时依赖在同一份 Nix 闭包中。
-包提供 Scheduler、Host Agent 和 Java 21/25，不包含 PostgreSQL 服务端、`psql` 或 `libpq`。`minigames-start`、`minigames-stop`、`minigames-update`、`minigames-check`、`scheduler` 直接调用 Rust，不再调用游戏仓的 `scripts/operator.sh`。
+包提供 Scheduler 和 Java 21/25，不包含 PostgreSQL 服务端、`psql` 或 `libpq`。`minigames-start`、`minigames-stop`、`minigames-update`、`minigames-check`、`scheduler` 直接调用 Rust，不再调用游戏仓的 `scripts/operator.sh`。
 
 `SHTECHCRAFT_ROOT` 指向可写游戏目录（缺省为当前目录）。保留其中的 `saves/`；配置和资源由 Web 和上游下载，凭据和数据不打入包。Web 配 `SCHEDULER_API_KEY` 和使用游戏机回环端口的 `SCHEDULER_POSTGRES_URL`；游戏机可以直接指定同值的 `SCHEDULER_WEB_KEY`，或者用 `SCHEDULER_WEB_KEY_FILE`（`0600` 文件），不能同时设置。
 
@@ -688,6 +688,8 @@ sudo nix-store --add-root /var/lib/minigames-package/current --realise "$(cat st
 ```
 
 导入不停止服务。在维护窗口以原游戏账号正常停服，再用新包启动。首次启动获取已批准发布，保留同一目录的 `saves/`。`minigames-update` 及游戏内 `/network update` 在新缓存准备完成且空服后切换发布；失败时保持或恢复之前的发布。`minigames-check` 显示最近一次准备完成的版本。运行包不会安装开机服务。
+
+托管模式的 Scheduler 每 30 秒使用现有 `SCHEDULER_WEB_URL` 和机器密钥主动上报聚合玩家数、子服状态、更新进度及过滤后的日志；上报失败不影响游戏进程。更新仍只由 `minigames-update` 或游戏内 `/network update` 发起。
 
 ### 托管 PostgreSQL：SSH 隧道
 
@@ -723,30 +725,3 @@ systemd 通过 `LoadCredential` 注入私钥，隧道只监听 `127.0.0.1:15432`
 
 Web 给 Scheduler 提供的 `SCHEDULER_POSTGRES_URL` 使用回环端口，各插件按配置选择库。游戏机不会直连发布数据库。`sslmode=disable` 只用于回环段，跨主机流量仍由 SSH 加密。
 
-## Host Agent（Production）
-
-Host Agent 用运行包的入口启动，确保它触发的游戏更新也使用包内 Scheduler 和工具：
-
-```bash
-/var/lib/minigames-package/current/bin/server-scheduler host-agent --config /srv/shtechcraft/host-agent.json
-```
-
-最小配置如下；`listen_port` 缺省为 `25580`：
-
-```json
-{
-  "listen_port": 25580,
-  "token": "replace-with-a-host-token-of-at-least-32-characters",
-  "prod_root": "/srv/shtechcraft/prod"
-}
-```
-
-服务只监听 `127.0.0.1`，所有 `/v1/` 请求都要求
-`Authorization: Bearer <host token>`。它提供 Production 状态、日志与更新接口。
-状态聚合 Scheduler 的 `/health`、`/admin/v1/servers`、`/admin/v1/players` 和
-`state/update.json`。存在 `state/release-mode` 时，`release_mode` 为 `postgresql`，
-`applied_revision` 读取 `state/db-release.json` 的 `id`，`git_head` 为 `null`；
-否则 `release_mode` 为 `git`，`applied_revision` 读取
-`update.applied_git_sha`，`git_head` 表示 checkout 当前提交。
-
-`POST /v1/prod/update` 接受可选的已批准 UUID `expected_revision`。新版 Web 发布由 Host Agent 转发给正在运行的 Scheduler，再由 Scheduler 启动独立更新进程；拒绝 `force` 和 `no_pull`。未迁移的旧目录仍按原 `server.sh` 约定运行。

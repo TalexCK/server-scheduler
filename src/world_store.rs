@@ -543,9 +543,16 @@ mod tests {
     let runtime = directory.path().join("runtime");
     materialize(&persistent, &runtime).await.unwrap();
     fs::create_dir_all(runtime.join("world")).await.unwrap();
-    fs::write(runtime.join("world/level.dat"), b"generated").await.unwrap();
+    fs::write(runtime.join("world/level.dat"), b"generated")
+      .await
+      .unwrap();
     persist(&persistent, &runtime).await.unwrap();
-    assert_eq!(fs::read(persistent.root.join("world/level.dat")).await.unwrap(), b"generated");
+    assert_eq!(
+      fs::read(persistent.root.join("world/level.dat"))
+        .await
+        .unwrap(),
+      b"generated"
+    );
   }
 
   #[tokio::test]

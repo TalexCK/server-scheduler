@@ -15,7 +15,7 @@ use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 use thiserror::Error;
 use tokio::{
   fs::{self, OpenOptions},
-  io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+  io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
   net::TcpListener,
   process::{Child, ChildStdin, Command},
   sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch},
@@ -1121,7 +1121,8 @@ impl InstanceManager {
         return Err(error);
       }
     };
-    let mut command = create_process_command(&pinned, &prepared, || std::env::var_os("SECRET_SALT"));
+    let mut command =
+      create_process_command(&pinned, &prepared, || std::env::var_os("SECRET_SALT"));
     let mut child = match spawn_instance_process(&mut command, &prepared).await {
       Ok(child) => child,
       Err(error) => {
@@ -1404,7 +1405,6 @@ impl InstanceManager {
     Ok(instance.info.read().await.clone())
   }
 
-
   pub async fn restart(&self, server_id: &str) -> Result<InstanceInfo, ManagerError> {
     // Restarting the proxy can disconnect the caller. Keep the reservation and
     // stop/start sequence alive even if the HTTP handler stops waiting for it.
@@ -1631,12 +1631,42 @@ impl InstanceManager {
       }
     }
     let path = self.latest_log(server_id).await?;
-    let content = fs::read_to_string(&path)
+    let mut file = fs::File::open(&path)
       .await
       .map_err(|source| ManagerError::Io {
         path: path.clone(),
         source,
       })?;
+    let length = file
+      .metadata()
+      .await
+      .map_err(|source| ManagerError::Io {
+        path: path.clone(),
+        source,
+      })?
+      .len();
+    // shortcut: archived reads scan 512 KiB, raise this only if 100 bounded lines can exceed it.
+    let start = length.saturating_sub(512 * 1024);
+    file
+      .seek(io::SeekFrom::Start(start))
+      .await
+      .map_err(|source| ManagerError::Io {
+        path: path.clone(),
+        source,
+      })?;
+    let mut content = String::new();
+    file
+      .read_to_string(&mut content)
+      .await
+      .map_err(|source| ManagerError::Io {
+        path: path.clone(),
+        source,
+      })?;
+    if start > 0 {
+      content = content
+        .split_once('\n')
+        .map_or(String::new(), |(_, tail)| tail.to_owned());
+    }
     let lines = content.lines().map(str::to_string).collect::<Vec<_>>();
     let start = lines.len().saturating_sub(count.min(LOG_HISTORY_LIMIT));
     Ok(lines.into_iter().skip(start).collect())

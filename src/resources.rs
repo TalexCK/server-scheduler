@@ -769,8 +769,8 @@ impl Updater {
       let lock_path = root.join("locks").join(format!("{}.lock", file.sha256));
       tokio::fs::create_dir_all(lock_path.parent().unwrap()).await?;
       let lock_path_for_task = lock_path.clone();
-      let _lock = tokio::task::spawn_blocking(move || ObjectLock::acquire(&lock_path_for_task))
-        .await??;
+      let _lock =
+        tokio::task::spawn_blocking(move || ObjectLock::acquire(&lock_path_for_task)).await??;
       if verified(&object, file).await? {
         ensure_readonly(&object)?;
         return Ok(object);
@@ -807,18 +807,23 @@ impl Updater {
     let index = cache_root.join("indices").join(format!("{cache_key}.json"));
     tokio::fs::create_dir_all(cache_root).await?;
     let lock = if cache_root != objects {
-      let lock_path = cache_root.join("locks").join(format!("{}.lock",
-        if file.sha256.is_empty() { &cache_key } else { &file.sha256 }
+      let lock_path = cache_root.join("locks").join(format!(
+        "{}.lock",
+        if file.sha256.is_empty() {
+          &cache_key
+        } else {
+          &file.sha256
+        }
       ));
       tokio::fs::create_dir_all(lock_path.parent().unwrap()).await?;
-      Some(
-        tokio::task::spawn_blocking(move || ObjectLock::acquire(&lock_path))
-          .await??,
-      )
+      Some(tokio::task::spawn_blocking(move || ObjectLock::acquire(&lock_path)).await??)
     } else {
       None
     };
-    for root in shared.into_iter().chain((shared != Some(cache_root)).then_some(cache_root)) {
+    for root in shared
+      .into_iter()
+      .chain((shared != Some(cache_root)).then_some(cache_root))
+    {
       let candidate_index = root.join("indices").join(format!("{cache_key}.json"));
       if let Ok(bytes) = tokio::fs::read(&candidate_index).await
         && let Ok(cached) = serde_json::from_slice::<ResourceFile>(&bytes)
@@ -941,7 +946,10 @@ pub(crate) fn java_command(
   version: crate::config::JavaVersion,
 ) -> tokio::process::Command {
   let mut command = tokio::process::Command::new(config.java_bin(version));
-  command.env_remove("SCHEDULER_WEB_KEY").env_remove("SCHEDULER_WEB_KEY_FILE").env_remove("SECRET_SALT");
+  command
+    .env_remove("SCHEDULER_WEB_KEY")
+    .env_remove("SCHEDULER_WEB_KEY_FILE")
+    .env_remove("SECRET_SALT");
   if let Ok(proxy) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
     if let Ok(url) = reqwest::Url::parse(&proxy) {
       if matches!(url.scheme(), "http" | "https") {
@@ -1027,7 +1035,8 @@ async fn resolve_url(client: &reqwest::Client, source: &Source) -> Result<String
         && !filename.chars().any(char::is_control)
       {
         let mut url = reqwest::Url::parse("https://cdn.modrinth.com")?;
-        url.path_segments_mut()
+        url
+          .path_segments_mut()
           .expect("Modrinth CDN URL is hierarchical")
           .extend(["data", project, "versions", version, filename]);
         return Ok(url.into());
@@ -1162,7 +1171,10 @@ fn relative(path: &Path) -> Result<()> {
 }
 
 fn valid_sha256(value: &str) -> bool {
-  value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+  value.len() == 64
+    && value
+      .bytes()
+      .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn validate_manifest(kind: &str, manifest: &Manifest) -> Result<()> {
@@ -1185,10 +1197,7 @@ fn validate_manifest(kind: &str, manifest: &Manifest) -> Result<()> {
           | Source::SpigotLatest { .. }
           | Source::CurseforgeLatest { .. }
       );
-      if !latest
-        && !matches!(file.source, Source::File { .. })
-        && !valid_sha256(&file.sha256)
-      {
+      if !latest && !matches!(file.source, Source::File { .. }) && !valid_sha256(&file.sha256) {
         return Err(io::Error::other("invalid SHA-256").into());
       }
       if !targets.insert(file.target.to_string_lossy().to_lowercase()) {
@@ -1377,9 +1386,7 @@ fn validate_oss_source(key: &str, sha256: &str) -> Result<()> {
     return Err(io::Error::other("OSS resources require a lowercase SHA-256").into());
   }
   let prefix = format!("cas/sha256/{}/{}.", &sha256[..2], sha256);
-  if !key.starts_with(&prefix)
-    || !["jar", "tar.zst", "tar.gz"].contains(&&key[prefix.len()..])
-  {
+  if !key.starts_with(&prefix) || !["jar", "tar.zst", "tar.gz"].contains(&&key[prefix.len()..]) {
     return Err(io::Error::other("OSS key does not match its content-addressed SHA-256").into());
   }
   Ok(())
@@ -1713,12 +1720,20 @@ pub(crate) mod tests {
 
   #[tokio::test]
   async fn pinned_modrinth_jars_use_the_cdn_without_metadata_requests() {
-    let url = resolve_url(&reqwest::Client::new(), &Source::Modrinth {
-      project: "Abc12345".into(),
-      version: "Def12345".into(),
-      filename: "example #1.jar".into(),
-    }).await.unwrap();
-    assert_eq!(url, "https://cdn.modrinth.com/data/Abc12345/versions/Def12345/example%20%231.jar");
+    let url = resolve_url(
+      &reqwest::Client::new(),
+      &Source::Modrinth {
+        project: "Abc12345".into(),
+        version: "Def12345".into(),
+        filename: "example #1.jar".into(),
+      },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      url,
+      "https://cdn.modrinth.com/data/Abc12345/versions/Def12345/example%20%231.jar"
+    );
   }
 
   #[cfg(unix)]
@@ -2161,8 +2176,8 @@ printf 'loader library' > "$output/libraries/net/fabricmc/fabric-loader/loader.j
   fn zstd_archive_uses_the_same_safe_extractor() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("world.tar.zst");
-    let encoder = zstd::stream::write::Encoder::new(std::fs::File::create(&path).unwrap(), 1)
-      .unwrap();
+    let encoder =
+      zstd::stream::write::Encoder::new(std::fs::File::create(&path).unwrap(), 1).unwrap();
     let mut archive = tar::Builder::new(encoder);
     let mut header = tar::Header::new_gnu();
     header.set_size(5);

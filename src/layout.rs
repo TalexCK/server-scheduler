@@ -646,14 +646,19 @@ async fn transfer_contents(
 }
 
 async fn transfer_file(source: &Path, target: &Path, prefer_link: bool) -> Result<(), LayoutError> {
-  let failure = |source| LayoutError::Io { path: target.to_path_buf(), source };
+  let failure = |source| LayoutError::Io {
+    path: target.to_path_buf(),
+    source,
+  };
   match fs::remove_file(target).await {
     Ok(()) => (),
     Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
     Err(error) => return Err(failure(error)),
   }
   if prefer_link
-    && source.extension().is_some_and(|ext| ext == "jar" || ext == "zip")
+    && source
+      .extension()
+      .is_some_and(|ext| ext == "jar" || ext == "zip")
     && fs::hard_link(source, target).await.is_ok()
   {
     return Ok(());
@@ -666,13 +671,17 @@ async fn transfer_file(source: &Path, target: &Path, prefer_link: bool) -> Resul
     use std::os::unix::fs::PermissionsExt;
     if permissions.mode() & 0o200 == 0 {
       permissions.set_mode(permissions.mode() | 0o200);
-      fs::set_permissions(target, permissions).await.map_err(failure)?;
+      fs::set_permissions(target, permissions)
+        .await
+        .map_err(failure)?;
     }
   }
   #[cfg(not(unix))]
   if permissions.readonly() {
     permissions.set_readonly(false);
-    fs::set_permissions(target, permissions).await.map_err(failure)?;
+    fs::set_permissions(target, permissions)
+      .await
+      .map_err(failure)?;
   }
   Ok(())
 }
@@ -832,7 +841,13 @@ mod tests {
     fs::set_permissions(&from, permissions).await.unwrap();
     transfer_file(&from, &mounted, true).await.unwrap();
     transfer_file(&from, &mounted, true).await.unwrap();
-    assert!(!fs::metadata(&mounted).await.unwrap().permissions().readonly());
+    assert!(
+      !fs::metadata(&mounted)
+        .await
+        .unwrap()
+        .permissions()
+        .readonly()
+    );
     fs::write(&mounted, b"bind = 25565").await.unwrap();
     assert_eq!(fs::read(&from).await.unwrap(), b"bind = ${SERVER_PORT}");
   }

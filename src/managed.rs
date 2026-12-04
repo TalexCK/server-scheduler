@@ -53,12 +53,20 @@ pub fn runtime_root(config: &LoadedConfig) -> Option<&Path> {
   (config.file == runtime_config(root) && is_managed(root)).then_some(root)
 }
 
-fn runtime_config(root: &Path) -> PathBuf { root.join("database/runtime-config.json") }
-fn applied_path(root: &Path) -> PathBuf { root.join("state/db-release.json") }
-fn salt_path(root: &Path) -> PathBuf { root.join("database/release-secret-salt") }
+fn runtime_config(root: &Path) -> PathBuf {
+  root.join("database/runtime-config.json")
+}
+fn applied_path(root: &Path) -> PathBuf {
+  root.join("state/db-release.json")
+}
+fn salt_path(root: &Path) -> PathBuf {
+  root.join("database/release-secret-salt")
+}
 
 fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
-  let parent = path.parent().ok_or_else(|| io::Error::other("missing file parent"))?;
+  let parent = path
+    .parent()
+    .ok_or_else(|| io::Error::other("missing file parent"))?;
   std::fs::create_dir_all(parent)?;
   let temp = parent.join(format!(".write-{}", Uuid::new_v4()));
   let result = (|| {
@@ -73,7 +81,9 @@ fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     file.write_all(contents)?;
     std::fs::rename(&temp, path)
   })();
-  if result.is_err() { let _ = std::fs::remove_file(&temp); }
+  if result.is_err() {
+    let _ = std::fs::remove_file(&temp);
+  }
   result
 }
 
@@ -86,7 +96,9 @@ fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn restore(path: &Path, old: Option<&[u8]>) -> io::Result<()> {
-  if let Some(bytes) = old { return write_private(path, bytes); }
+  if let Some(bytes) = old {
+    return write_private(path, bytes);
+  }
   match std::fs::remove_file(path) {
     Ok(()) => Ok(()),
     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -95,7 +107,9 @@ fn restore(path: &Path, old: Option<&[u8]>) -> io::Result<()> {
 }
 
 fn root() -> io::Result<PathBuf> {
-  let root = std::env::var_os("SHTECHCRAFT_ROOT").map(PathBuf::from).map_or_else(std::env::current_dir, Ok)?;
+  let root = std::env::var_os("SHTECHCRAFT_ROOT")
+    .map(PathBuf::from)
+    .map_or_else(std::env::current_dir, Ok)?;
   std::fs::create_dir_all(&root)?;
   root.canonicalize()
 }
@@ -103,18 +117,29 @@ fn root() -> io::Result<PathBuf> {
 pub fn spawn_update(root: &Path, expected: Option<Uuid>) -> io::Result<()> {
   let log = root.join("logs/update.log");
   std::fs::create_dir_all(root.join("logs"))?;
-  let output = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+  let output = std::fs::OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(log)?;
   let mut command = ProcessCommand::new(std::env::current_exe()?);
-  command.args(["deployment", "update"]).env("SHTECHCRAFT_ROOT", root)
-    .stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output);
-  if let Some(id) = expected { command.arg("--expected-release").arg(id.to_string()); }
+  command
+    .args(["deployment", "update"])
+    .env("SHTECHCRAFT_ROOT", root)
+    .stdin(Stdio::null())
+    .stdout(output.try_clone()?)
+    .stderr(output);
+  if let Some(id) = expected {
+    command.arg("--expected-release").arg(id.to_string());
+  }
   #[cfg(unix)]
   {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
   }
   let mut child = command.spawn()?;
-  std::thread::spawn(move || { let _ = child.wait(); });
+  std::thread::spawn(move || {
+    let _ = child.wait();
+  });
   Ok(())
 }
 
@@ -122,18 +147,29 @@ pub async fn run(command: Command) -> Result<()> {
   let root = root()?;
   std::fs::create_dir_all(root.join("state"))?;
   match command {
-    Command::Update { expected_release, background: true } => Ok(spawn_update(&root, expected_release)?),
+    Command::Update {
+      expected_release,
+      background: true,
+    } => Ok(spawn_update(&root, expected_release)?),
     Command::Start => apply(&root, None, true).await,
-    Command::Update { expected_release, background: false } => apply(&root, expected_release, false).await,
+    Command::Update {
+      expected_release,
+      background: false,
+    } => apply(&root, expected_release, false).await,
     Command::Stop => {
-      let _lock = UpdateLock::acquire(&root.join("state/web-update.lock")).map_err(io::Error::other)?;
+      let _lock =
+        UpdateLock::acquire(&root.join("state/web-update.lock")).map_err(io::Error::other)?;
       crate::stop_scheduler(&LoadedConfig::load(runtime_config(&root)).await?).await
     }
     Command::Check => {
       let applied = std::fs::read(applied_path(&root))?;
       let _: Applied = serde_json::from_slice(&applied)?;
       let config = LoadedConfig::load(runtime_config(&root)).await?;
-      if !config.resolve(&config.value.paths.resources).join("current.json").is_file() {
+      if !config
+        .resolve(&config.value.paths.resources)
+        .join("current.json")
+        .is_file()
+      {
         return Err(io::Error::other("no prepared release in the resource cache").into());
       }
       println!("{}", String::from_utf8(applied)?);
@@ -145,27 +181,48 @@ pub async fn run(command: Command) -> Result<()> {
 fn publish_status(root: &Path, status: &UpdateStatus) -> Result<()> {
   let mut status = serde_json::to_value(status)?;
   status["pid"] = json!(std::process::id());
-  write_private(&root.join("state/update.json"), &serde_json::to_vec(&status)?)?;
+  write_private(
+    &root.join("state/update.json"),
+    &serde_json::to_vec(&status)?,
+  )?;
   Ok(())
 }
 
 async fn apply(root: &Path, expected: Option<Uuid>, start: bool) -> Result<()> {
   let _lock = UpdateLock::acquire(&root.join("state/web-update.lock")).map_err(io::Error::other)?;
-  let mut status = UpdateStatus { id: Uuid::new_v4().to_string(), phase: "running".into(),
-    completed: 0, total: 1, message: "Reading the approved Web release".into(), revision: None };
+  let mut status = UpdateStatus {
+    id: Uuid::new_v4().to_string(),
+    phase: "running".into(),
+    completed: 0,
+    total: 1,
+    message: "Reading the approved Web release".into(),
+    revision: None,
+  };
   publish_status(root, &status)?;
   let result = apply_release(root, expected, start, &mut status).await;
   status.phase = if result.is_ok() { "complete" } else { "failed" }.into();
-  status.message = result.as_ref().map_or_else(|e| e.to_string(), |_| "Approved release prepared".into());
+  status.message = result
+    .as_ref()
+    .map_or_else(|e| e.to_string(), |_| "Approved release prepared".into());
   publish_status(root, &status)?;
   result
 }
 
-fn generated_config(root: &Path, staged: &Staged, old: Option<&LoadedConfig>) -> Result<SchedulerConfig> {
+fn generated_config(
+  root: &Path,
+  staged: &Staged,
+  old: Option<&LoadedConfig>,
+) -> Result<SchedulerConfig> {
   let source = &staged.source;
-  let cache = root.join("cache/web-deployments").join(format!("{}-{}", staged.id, staged.version));
-  let java21 = std::env::var_os("SHTECHCRAFT_JAVA21_HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("Java 21 home is not configured"))?;
-  let java25 = std::env::var_os("SHTECHCRAFT_JAVA25_HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("Java 25 home is not configured"))?;
+  let cache = root
+    .join("cache/web-deployments")
+    .join(format!("{}-{}", staged.id, staged.version));
+  let java21 = std::env::var_os("SHTECHCRAFT_JAVA21_HOME")
+    .map(PathBuf::from)
+    .ok_or_else(|| io::Error::other("Java 21 home is not configured"))?;
+  let java25 = std::env::var_os("SHTECHCRAFT_JAVA25_HOME")
+    .map(PathBuf::from)
+    .ok_or_else(|| io::Error::other("Java 25 home is not configured"))?;
   let value = json!({
     "api": old.map(|c| json!(c.value.api)).unwrap_or_else(|| json!({"port":25566,"token":Uuid::new_v4().simple().to_string()})),
     "bridge": old.map(|c| json!(c.value.bridge)).unwrap_or_else(|| json!({"token":Uuid::new_v4().simple().to_string()})),
@@ -183,32 +240,62 @@ fn generated_config(root: &Path, staged: &Staged, old: Option<&LoadedConfig>) ->
   Ok(serde_json::from_value(value)?)
 }
 
-async fn apply_release(root: &Path, expected: Option<Uuid>, start: bool, status: &mut UpdateStatus) -> Result<()> {
+async fn apply_release(
+  root: &Path,
+  expected: Option<Uuid>,
+  start: bool,
+  status: &mut UpdateStatus,
+) -> Result<()> {
   let active = runtime_config(root);
   let old_bytes = read_optional(&active)?;
-  let old = if old_bytes.is_some() { Some(LoadedConfig::load(&active).await?) } else { None };
+  let old = if old_bytes.is_some() {
+    Some(LoadedConfig::load(&active).await?)
+  } else {
+    None
+  };
   let old_salt = read_optional(&salt_path(root))?;
   let old_applied = read_optional(&applied_path(root))?;
   let old_client = old.as_ref().map(SchedulerClient::new).transpose()?;
-  let running = match &old_client { Some(client) => client.healthy().await, None => false };
-  if start && running { return Err(io::Error::other("scheduler is already running").into()); }
+  let running = match &old_client {
+    Some(client) => client.healthy().await,
+    None => false,
+  };
+  if start && running {
+    return Err(io::Error::other("scheduler is already running").into());
+  }
 
-  let staged = web_release::stage(root, expected).await.map_err(io::Error::other)?;
-  let applied = Applied { id: staged.id, version: staged.version.clone() };
+  let staged = web_release::stage(root, expected)
+    .await
+    .map_err(io::Error::other)?;
+  let applied = Applied {
+    id: staged.id,
+    version: staged.version.clone(),
+  };
   status.revision = Some(staged.id.to_string());
   let mut value = generated_config(root, &staged, old.as_ref())?;
   value.postgresql.ssh = staged.postgres.ssh.clone();
   let bytes = serde_json::to_vec(&value)?;
   let salt = staged.secret_salt.as_deref().map(str::as_bytes);
-  if running && old_bytes.as_deref() == Some(&bytes) && old_salt.as_deref() == salt
-    && old_applied.as_deref().and_then(|b| serde_json::from_slice::<Applied>(b).ok()).as_ref() == Some(&applied) {
+  if running
+    && old_bytes.as_deref() == Some(&bytes)
+    && old_salt.as_deref() == salt
+    && old_applied
+      .as_deref()
+      .and_then(|b| serde_json::from_slice::<Applied>(b).ok())
+      .as_ref()
+      == Some(&applied)
+  {
     status.completed = status.total;
     return Ok(());
   }
 
   // Build in a release-specific cache. The running daemon continues to use its old cache.
   let prepare = value.paths.resources.join("prepare-config.json");
-  let public_prepare = if value.postgresql.ssh.take().is_some() { Some(serde_json::to_vec(&value)?) } else { None };
+  let public_prepare = if value.postgresql.ssh.take().is_some() {
+    Some(serde_json::to_vec(&value)?)
+  } else {
+    None
+  };
   write_private(&prepare, public_prepare.as_deref().unwrap_or(&bytes))?;
   let preparation = async {
     let config = Arc::new(LoadedConfig::load(&prepare).await?);
@@ -219,11 +306,14 @@ async fn apply_release(root: &Path, expected: Option<Uuid>, start: bool, status:
     for id in ids {
       status.message = format!("Preparing {id}");
       publish_status(root, status)?;
-      deployment::prepare(config.clone(), &id, false).await.map_err(io::Error::other)?;
+      deployment::prepare(config.clone(), &id, false)
+        .await
+        .map_err(io::Error::other)?;
       status.completed += 1;
     }
     Ok::<_, Box<dyn std::error::Error>>(())
-  }.await;
+  }
+  .await;
   let _ = std::fs::remove_file(&prepare);
   preparation?;
 
@@ -232,18 +322,28 @@ async fn apply_release(root: &Path, expected: Option<Uuid>, start: bool, status:
     let client = old_client.as_ref().unwrap();
     while !client.players().await?.is_empty() {
       status.phase = "waiting".into();
-      status.message = "Waiting for all players to leave before applying the approved release".into();
+      status.message =
+        "Waiting for all players to leave before applying the approved release".into();
       publish_status(root, status)?;
       tokio::time::sleep(Duration::from_secs(10)).await;
     }
-    active_ids = client.list().await?.into_iter().filter(|instance| instance.state.active())
-      .map(|instance| instance.server_id).collect();
+    active_ids = client
+      .list()
+      .await?
+      .into_iter()
+      .filter(|instance| instance.state.active())
+      .map(|instance| instance.server_id)
+      .collect();
   }
-  web_release::verify_current(staged.id, &staged.version).await.map_err(io::Error::other)?;
+  web_release::verify_current(staged.id, &staged.version)
+    .await
+    .map_err(io::Error::other)?;
   status.phase = "running".into();
   status.message = "Applying the approved release".into();
   publish_status(root, status)?;
-  if running { crate::stop_scheduler(old.as_ref().unwrap()).await?; }
+  if running {
+    crate::stop_scheduler(old.as_ref().unwrap()).await?;
+  }
 
   let marker = root.join("state/web-release-mode");
   let release_mode = root.join("state/release-mode");
@@ -260,20 +360,32 @@ async fn apply_release(root: &Path, expected: Option<Uuid>, start: bool, status:
     }
     write_private(&applied_path(root), &serde_json::to_vec(&applied)?)?;
     Ok::<_, Box<dyn std::error::Error>>(())
-  }.await;
+  }
+  .await;
   if let Err(error) = result {
     if let Ok(config) = LoadedConfig::load(&active).await {
       let client = SchedulerClient::new(&config)?;
-      if client.healthy().await { crate::stop_scheduler(&config).await?; }
+      if client.healthy().await {
+        crate::stop_scheduler(&config).await?;
+      }
     }
     restore(&active, old_bytes.as_deref())?;
     restore(&salt_path(root), old_salt.as_deref())?;
-    if !had_marker { restore(&marker, None)?; }
-    if !had_release_mode { restore(&release_mode, None)?; }
+    if !had_marker {
+      restore(&marker, None)?;
+    }
+    if !had_release_mode {
+      restore(&release_mode, None)?;
+    }
     if running {
       let salt = old_salt.as_deref().map(std::str::from_utf8).transpose()?;
       if let Err(recovery) = boot(&LoadedConfig::load(&active).await?, salt, &active_ids).await {
-        return Err(io::Error::other(format!("release failed: {error}; previous release did not recover: {recovery}")).into());
+        return Err(
+          io::Error::other(format!(
+            "release failed: {error}; previous release did not recover: {recovery}"
+          ))
+          .into(),
+        );
       }
     }
     return Err(error);
@@ -281,7 +393,11 @@ async fn apply_release(root: &Path, expected: Option<Uuid>, start: bool, status:
   Ok(())
 }
 
-async fn boot(config: &LoadedConfig, salt: Option<&str>, previously_active: &BTreeSet<String>) -> Result<()> {
+async fn boot(
+  config: &LoadedConfig,
+  salt: Option<&str>,
+  previously_active: &BTreeSet<String>,
+) -> Result<()> {
   let mut required = BTreeMap::new();
   let mut manual = Vec::new();
   for id in config.server_ids().await? {
@@ -289,25 +405,45 @@ async fn boot(config: &LoadedConfig, salt: Option<&str>, previously_active: &BTr
     let auto = required_server(&definition);
     if auto || previously_active.contains(&id) {
       required.insert(id.clone(), definition.startup_timeout_seconds);
-      if !auto { manual.push(id); }
+      if !auto {
+        manual.push(id);
+      }
     }
   }
   crate::start_background_with_salt(config, salt).await?;
   let client = SchedulerClient::new(config)?;
-  for id in manual { client.launch(&id, Vec::new()).await?; }
+  for id in manual {
+    client.launch(&id, Vec::new()).await?;
+  }
   let started = tokio::time::Instant::now();
   loop {
     for instance in client.list().await? {
       if required.contains_key(&instance.server_id) {
         match instance.state {
-          InstanceState::Ready => { required.remove(&instance.server_id); }
-          InstanceState::Failed | InstanceState::Exited => return Err(io::Error::other(format!("{} exited before Bridge readiness; see {}", instance.server_id, instance.log_file.display())).into()),
+          InstanceState::Ready => {
+            required.remove(&instance.server_id);
+          }
+          InstanceState::Failed | InstanceState::Exited => {
+            return Err(
+              io::Error::other(format!(
+                "{} exited before Bridge readiness; see {}",
+                instance.server_id,
+                instance.log_file.display()
+              ))
+              .into(),
+            );
+          }
           _ => (),
         }
       }
     }
-    if required.is_empty() { return Ok(()); }
-    if let Some((id, _)) = required.iter().find(|(_, timeout)| started.elapsed().as_secs() > timeout.saturating_add(30)) {
+    if required.is_empty() {
+      return Ok(());
+    }
+    if let Some((id, _)) = required
+      .iter()
+      .find(|(_, timeout)| started.elapsed().as_secs() > timeout.saturating_add(30))
+    {
       return Err(io::Error::other(format!("{id} timed out before Bridge readiness")).into());
     }
     tokio::time::sleep(Duration::from_secs(1)).await;

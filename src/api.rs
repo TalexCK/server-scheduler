@@ -132,7 +132,10 @@ struct ResourceUpdate {
   expected_revision: Option<uuid::Uuid>,
 }
 
-async fn resource_update(State(state): State<ApiState>, Query(input): Query<ResourceUpdate>) -> Json<crate::resources::UpdateStatus> {
+async fn resource_update(
+  State(state): State<ApiState>,
+  Query(input): Query<ResourceUpdate>,
+) -> Json<crate::resources::UpdateStatus> {
   Json(state.manager.resources.start(input.expected_revision).await)
 }
 async fn resource_update_status(
@@ -246,7 +249,6 @@ async fn terminate_server(
 ) -> Result<Json<crate::protocol::InstanceInfo>, ApiError> {
   Ok(Json(state.manager.stop(&server_id).await?))
 }
-
 
 async fn restart_server(
   State(state): State<ApiState>,
