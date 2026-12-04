@@ -103,6 +103,16 @@ impl SchedulerClient {
       .await
   }
 
+  pub async fn reload(&self) -> Result<(), ClientError> {
+    let response = self
+      .client
+      .post(format!("{}/admin/v1/system/reload", self.base_url))
+      .bearer_auth(&self.token)
+      .send()
+      .await?;
+    ensure_success(response).await.map(|_| ())
+  }
+
   pub async fn shutdown(&self) -> Result<(), ClientError> {
     let response = self
       .client

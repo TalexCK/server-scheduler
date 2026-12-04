@@ -58,6 +58,7 @@ pub fn router(state: ApiState) -> Router {
     )
     .route("/resources/update", post(resource_update))
     .route("/resources/update", get(resource_update_status))
+    .route("/system/reload", post(reload_system))
     .route("/system/shutdown", post(shutdown))
     .route_layer(middleware::from_fn_with_state(
       AuthState {
@@ -163,9 +164,9 @@ async fn resource_update_status_bridge(State(state): State<ApiState>) -> String 
     .unwrap_or_else(|| "No resource update has been started.".into())
 }
 async fn catalog_revision(State(state): State<ApiState>) -> String {
-  let pointer = state
-    .config
-    .resolve(&state.config.value.paths.resources)
+  let config = state.manager.current_config();
+  let pointer = config
+    .resolve(&config.value.paths.resources)
     .join("current.json");
   tokio::fs::read(pointer)
     .await
@@ -320,6 +321,22 @@ async fn destroy_solo_session(
   Ok(Json(result))
 }
 
+async fn reload_system(State(state): State<ApiState>) -> Result<StatusCode, ApiError> {
+  let current = state.manager.current_config();
+  let next = Arc::new(
+    LoadedConfig::load(&current.file)
+      .await
+      .map_err(crate::layout::LayoutError::from)
+      .map_err(ManagerError::from)?,
+  );
+  let salt = crate::managed::runtime_root(&next)
+    .map(|root| root.join("database/release-secret-salt"))
+    .and_then(|path| std::fs::read_to_string(path).ok())
+    .map(std::ffi::OsString::from);
+  state.manager.reload(next, salt).await?;
+  Ok(StatusCode::NO_CONTENT)
+}
+
 async fn shutdown(State(state): State<ApiState>) -> StatusCode {
   let _ = state.shutdown.send(());
   StatusCode::ACCEPTED
@@ -389,7 +406,8 @@ async fn bridge_list_players(State(state): State<ApiState>) -> String {
 
 async fn bridge_definitions(State(state): State<ApiState>) -> Result<String, ApiError> {
   let ids = state
-    .config
+    .manager
+    .current_config()
     .server_ids()
     .await
     .map_err(crate::layout::LayoutError::from)
@@ -409,8 +427,8 @@ async fn bridge_games(
   State(state): State<ApiState>,
   Query(query): Query<GameCatalogQuery>,
 ) -> Result<String, ApiError> {
-  let games = state
-    .config
+  let config = state.manager.current_config();
+  let games = config
     .game_definitions()
     .await
     .map_err(crate::layout::LayoutError::from)
@@ -431,8 +449,7 @@ async fn bridge_games(
     })
     .collect::<Vec<_>>();
   if query.include_external {
-    let external = state
-      .config
+    let external = config
       .external_servers()
       .await
       .map_err(crate::layout::LayoutError::from)
@@ -455,7 +472,8 @@ async fn bridge_games(
 
 async fn bridge_game_details(State(state): State<ApiState>) -> Result<String, ApiError> {
   let games = state
-    .config
+    .manager
+    .current_config()
     .game_definitions()
     .await
     .map_err(crate::layout::LayoutError::from)

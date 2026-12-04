@@ -137,20 +137,31 @@ pub struct UpdateStatus {
 }
 #[derive(Clone)]
 pub struct Updater {
-  config: Arc<LoadedConfig>,
+  config: Arc<std::sync::RwLock<Arc<LoadedConfig>>>,
   status: Arc<Mutex<Option<UpdateStatus>>>,
 }
 impl Updater {
   pub fn new(config: Arc<LoadedConfig>) -> Self {
+    Self::new_shared(Arc::new(std::sync::RwLock::new(config)))
+  }
+  pub fn new_shared(config: Arc<std::sync::RwLock<Arc<LoadedConfig>>>) -> Self {
     Self {
       config,
       status: Arc::new(Mutex::new(None)),
     }
   }
+  fn current_config(&self) -> Arc<LoadedConfig> {
+    self
+      .config
+      .read()
+      .unwrap_or_else(|error| error.into_inner())
+      .clone()
+  }
   pub async fn status(&self) -> Option<UpdateStatus> {
-    let root = crate::managed::runtime_root(&self.config)
+    let config = self.current_config();
+    let root = crate::managed::runtime_root(&config)
       .map(Path::to_path_buf)
-      .unwrap_or_else(|| self.config.resolve(&self.config.value.paths.manifests));
+      .unwrap_or_else(|| config.resolve(&config.value.paths.manifests));
     let path = root.join("state/update.json");
     if let Ok(bytes) = tokio::fs::read(&path).await {
       if let Ok(mut status) = serde_json::from_slice::<UpdateStatus>(&bytes) {
@@ -194,7 +205,8 @@ impl Updater {
     if let Some(current) = state.as_ref().filter(|s| s.phase == "running") {
       return current.clone();
     }
-    let root = self.config.resolve(&self.config.value.paths.manifests);
+    let config = self.current_config();
+    let root = config.resolve(&config.value.paths.manifests);
     let mut next = UpdateStatus {
       id: Uuid::new_v4().to_string(),
       phase: "queued".into(),
@@ -206,12 +218,11 @@ impl Updater {
     let task_state = self.status.clone();
     let task_id = next.id.clone();
     let result = (|| -> io::Result<()> {
-      if let Some(root) = crate::managed::runtime_root(&self.config) {
+      if let Some(root) = crate::managed::runtime_root(&config) {
         return crate::managed::spawn_update(root, expected_revision);
       }
-      let log_path = self
-        .config
-        .resolve(&self.config.value.paths.logs)
+      let log_path = config
+        .resolve(&config.value.paths.logs)
         .join("update-launch.log");
       std::fs::create_dir_all(log_path.parent().unwrap())?;
       let log = std::fs::OpenOptions::new()
@@ -266,11 +277,14 @@ impl Updater {
       total: 1,
       message: format!(
         "Running ./server.sh update; output: {}",
-        self
-          .config
-          .resolve(&self.config.value.paths.logs)
-          .join("resource-update.log")
-          .display()
+        {
+          let config = self.current_config();
+          config
+            .resolve(&config.value.paths.logs)
+            .join("resource-update.log")
+            .display()
+            .to_string()
+        }
       ),
       revision: None,
     };
@@ -303,11 +317,11 @@ impl Updater {
   async fn run_server_update(&self) -> Result<String> {
     // Runtime configuration can live under database/. The manifests path names
     // the deployment root containing server.sh, independently of the daemon cwd.
-    let root = self.config.resolve(&self.config.value.paths.manifests);
+    let config = self.current_config();
+    let root = config.resolve(&config.value.paths.manifests);
     let script = root.join("server.sh");
-    let log_path = self
-      .config
-      .resolve(&self.config.value.paths.logs)
+    let log_path = config
+      .resolve(&config.value.paths.logs)
       .join("resource-update.log");
     tokio::fs::create_dir_all(log_path.parent().unwrap()).await?;
     let log = std::fs::OpenOptions::new()
@@ -346,9 +360,8 @@ impl Updater {
         .into(),
       );
     }
-    let pointer = self
-      .config
-      .resolve(&self.config.value.paths.resources)
+    let pointer = config
+      .resolve(&config.value.paths.resources)
       .join("current.json");
     let active: ActiveGeneration = serde_json::from_slice(&tokio::fs::read(pointer).await?)?;
     Uuid::parse_str(&active.revision)?;
@@ -364,7 +377,7 @@ impl Updater {
   }
   #[cfg(test)]
   pub async fn run(&self) -> Result<String> {
-    let config = &self.config;
+    let config = self.current_config();
     let resource_root = config.resolve(&config.value.paths.resources);
     tokio::fs::create_dir_all(resource_root.join("generations")).await?;
     let _lock = UpdateLock::acquire(&resource_root.join("update.lock"))?;
@@ -390,7 +403,8 @@ impl Updater {
     Ok(revision)
   }
   pub(crate) async fn prepare(&self, staging: &Path, server: Option<&str>) -> Result<()> {
-    let config = &self.config;
+    let config = self.current_config();
+    let config = config.as_ref();
     let mut manifests = BTreeMap::new();
     for kind in KINDS {
       let bytes = tokio::fs::read(
@@ -526,7 +540,7 @@ impl Updater {
         .await?;
       }
     }
-    let mut candidate = (**config).clone();
+    let mut candidate = (*config).clone();
     candidate.generation = Some(staging.to_path_buf());
     for id in candidate.server_ids().await? {
       let definition = candidate.load_server(&id).await?;
@@ -568,9 +582,9 @@ impl Updater {
       .as_str()
       .ok_or_else(|| io::Error::other("Fabric installer download URL missing"))?;
     validate_url(url)?;
-    let objects = self
-      .config
-      .resolve(&self.config.value.paths.resources)
+    let config = self.current_config();
+    let objects = config
+      .resolve(&config.value.paths.resources)
       .join("objects");
     let key = format!(
       "{:x}",
@@ -619,9 +633,10 @@ impl Updater {
   ) -> Result<Vec<ResourceFile>> {
     let stage = objects.join(format!(".fabric-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&stage).await?;
+    let config = self.current_config();
     let result = async {
       let output = logged_command(
-        java_command(&self.config, crate::config::JavaVersion::Java25)
+        java_command(&config, crate::config::JavaVersion::Java25)
           .arg("-Xmx512M")
           .arg("-jar")
           .arg(installer)
@@ -703,15 +718,14 @@ impl Updater {
     file: &ResourceFile,
     objects: &Path,
   ) -> Result<PathBuf> {
+    let config = self.current_config();
     if let Source::File { path } = &file.source {
-      let input = self
-        .config
-        .resolve(&self.config.value.paths.manifests)
+      let input = config
+        .resolve(&config.value.paths.manifests)
         .join(path)
         .canonicalize()?;
-      let depend = self
-        .config
-        .resolve(&self.config.value.paths.manifests)
+      let depend = config
+        .resolve(&config.value.paths.manifests)
         .join("depend")
         .canonicalize()?;
       if !input.starts_with(depend) || !input.is_file() {
@@ -729,13 +743,12 @@ impl Updater {
       return Ok(input);
     }
     if let Source::Oss { key } = &file.source {
-      if self.config.value.oss.is_none() {
+      if config.value.oss.is_none() {
         return Err(io::Error::other("OSS source requires scheduler oss configuration").into());
       }
       validate_oss_source(key, &file.sha256)?;
     }
-    let shared = self
-      .config
+    let shared = config
       .value
       .oss
       .as_ref()
@@ -762,7 +775,7 @@ impl Updater {
       }
     }
     if let Source::Oss { key } = &file.source {
-      let oss = self.config.value.oss.as_ref().unwrap();
+      let oss = config.value.oss.as_ref().unwrap();
       let root = cache_root;
       let object = root.join(&file.sha256[..2]).join(&file.sha256);
       tokio::fs::create_dir_all(object.parent().unwrap()).await?;

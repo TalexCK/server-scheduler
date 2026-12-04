@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
   client::SchedulerClient,
-  config::{LoadedConfig, SchedulerConfig},
+  config::{LoadedConfig, SchedulerConfig, ServerDefinition},
   deployment,
   manager::required_server,
   protocol::InstanceState,
@@ -317,8 +317,12 @@ async fn apply_release(
   let _ = std::fs::remove_file(&prepare);
   preparation?;
 
+  let can_hot_reload = running
+    && old
+      .as_ref()
+      .is_some_and(|previous| previous.value.postgresql == value.postgresql);
   let mut active_ids = BTreeSet::new();
-  if running {
+  if running && !can_hot_reload {
     let client = old_client.as_ref().unwrap();
     while !client.players().await?.is_empty() {
       status.phase = "waiting".into();
@@ -341,7 +345,7 @@ async fn apply_release(
   status.phase = "running".into();
   status.message = "Applying the approved release".into();
   publish_status(root, status)?;
-  if running {
+  if running && !can_hot_reload {
     crate::stop_scheduler(old.as_ref().unwrap()).await?;
   }
 
@@ -354,7 +358,9 @@ async fn apply_release(
     restore(&salt_path(root), salt)?;
     write_private(&marker, b"")?;
     write_private(&release_mode, b"")?;
-    if start || running {
+    if can_hot_reload {
+      old_client.as_ref().unwrap().reload().await?;
+    } else if start || running {
       let config = LoadedConfig::load(&active).await?;
       boot(&config, staged.secret_salt.as_deref(), &active_ids).await?;
     }
@@ -363,10 +369,12 @@ async fn apply_release(
   }
   .await;
   if let Err(error) = result {
-    if let Ok(config) = LoadedConfig::load(&active).await {
-      let client = SchedulerClient::new(&config)?;
-      if client.healthy().await {
-        crate::stop_scheduler(&config).await?;
+    if !can_hot_reload {
+      if let Ok(config) = LoadedConfig::load(&active).await {
+        let client = SchedulerClient::new(&config)?;
+        if client.healthy().await {
+          crate::stop_scheduler(&config).await?;
+        }
       }
     }
     restore(&active, old_bytes.as_deref())?;
@@ -377,7 +385,7 @@ async fn apply_release(
     if !had_release_mode {
       restore(&release_mode, None)?;
     }
-    if running {
+    if running && !can_hot_reload {
       let salt = old_salt.as_deref().map(std::str::from_utf8).transpose()?;
       if let Err(recovery) = boot(&LoadedConfig::load(&active).await?, salt, &active_ids).await {
         return Err(
@@ -393,23 +401,42 @@ async fn apply_release(
   Ok(())
 }
 
-async fn boot(
-  config: &LoadedConfig,
-  salt: Option<&str>,
+fn relaunchable_after_update(definition: &ServerDefinition) -> bool {
+  !definition
+    .gamevoting
+    .as_ref()
+    .is_some_and(|game| game.solo)
+}
+
+fn plan_boot_targets(
+  definitions: impl IntoIterator<Item = (String, ServerDefinition)>,
   previously_active: &BTreeSet<String>,
-) -> Result<()> {
+) -> (BTreeMap<String, u64>, Vec<String>) {
   let mut required = BTreeMap::new();
   let mut manual = Vec::new();
-  for id in config.server_ids().await? {
-    let definition = config.load_server(&id).await?;
+  for (id, definition) in definitions {
     let auto = required_server(&definition);
-    if auto || previously_active.contains(&id) {
+    if auto || (previously_active.contains(&id) && relaunchable_after_update(&definition)) {
       required.insert(id.clone(), definition.startup_timeout_seconds);
       if !auto {
         manual.push(id);
       }
     }
   }
+  (required, manual)
+}
+
+async fn boot(
+  config: &LoadedConfig,
+  salt: Option<&str>,
+  previously_active: &BTreeSet<String>,
+) -> Result<()> {
+  let mut definitions = Vec::new();
+  for id in config.server_ids().await? {
+    let definition = config.load_server(&id).await?;
+    definitions.push((id, definition));
+  }
+  let (mut required, manual) = plan_boot_targets(definitions, previously_active);
   crate::start_background_with_salt(config, salt).await?;
   let client = SchedulerClient::new(config)?;
   for id in manual {
@@ -447,5 +474,104 @@ async fn boot(
       return Err(io::Error::other(format!("{id} timed out before Bridge readiness")).into());
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn server_def(autostart: bool, gamevoting: Option<serde_json::Value>) -> ServerDefinition {
+    serde_json::from_value(json!({
+      "core": {
+        "kind": "fabric",
+        "minecraft_version": "26.2",
+        "jar": "fabric-server-launch.jar",
+        "java": "25"
+      },
+      "memory": {
+        "initial_mib": 1024,
+        "maximum_mib": 2048
+      },
+      "autostart": autostart,
+      "gamevoting": gamevoting
+    }))
+    .expect("valid server definition")
+  }
+
+  #[test]
+  fn plan_boot_targets_skips_on_demand_and_player_world_solo_servers() {
+    let definitions = vec![
+      ("Lobby".into(), server_def(true, None)),
+      (
+        "AlwaysSolo".into(),
+        server_def(
+          false,
+          Some(json!({
+            "id": "always_solo",
+            "name": "Always Solo",
+            "material": "STONE",
+            "solo": true,
+            "solo_mode": "shared",
+            "solo_startup": "always"
+          })),
+        ),
+      ),
+      (
+        "Bingo".into(),
+        server_def(
+          false,
+          Some(json!({
+            "id": "bingo",
+            "name": "Bingo",
+            "material": "FILLED_MAP",
+            "solo": true,
+            "solo_mode": "shared",
+            "solo_startup": "on_demand"
+          })),
+        ),
+      ),
+      (
+        "Terrace".into(),
+        server_def(
+          false,
+          Some(json!({
+            "id": "terrace_2",
+            "name": "Terrace 2",
+            "material": "MOSS_BLOCK",
+            "solo": true,
+            "solo_mode": "player_world",
+            "solo_startup": "on_demand"
+          })),
+        ),
+      ),
+      (
+        "Bedwars".into(),
+        server_def(
+          false,
+          Some(json!({
+            "id": "bedwars",
+            "name": "Bedwars",
+            "material": "RED_BED",
+            "solo": false
+          })),
+        ),
+      ),
+    ];
+
+    let previously_active = BTreeSet::from([
+      "Lobby".into(),
+      "Bingo".into(),
+      "Terrace".into(),
+      "Bedwars".into(),
+    ]);
+    let (required, manual) = plan_boot_targets(definitions, &previously_active);
+
+    assert!(required.contains_key("Lobby"));
+    assert!(required.contains_key("AlwaysSolo"));
+    assert!(required.contains_key("Bedwars"));
+    assert!(!required.contains_key("Bingo"));
+    assert!(!required.contains_key("Terrace"));
+    assert_eq!(manual, vec!["Bedwars".to_string()]);
   }
 }

@@ -5,8 +5,8 @@ use std::{
   path::{Path, PathBuf},
   process::Stdio,
   sync::{
-    Arc, Mutex as StdMutex,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex as StdMutex, RwLock as StdRwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
   },
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -43,10 +43,13 @@ const LOG_HISTORY_LIMIT: usize = 2000;
 const PORT_REUSE_COOLDOWN: Duration = Duration::from_secs(30);
 const SOLO_ONLINE_WAIT: Duration = Duration::from_secs(1);
 const SOLO_ONLINE_RETRY: Duration = Duration::from_millis(100);
+const UPDATE_RESTART_EMPTY_GRACE_SECONDS: u64 = 600;
 
 #[derive(Clone)]
 pub struct InstanceManager {
-  config: Arc<LoadedConfig>,
+  config: Arc<StdRwLock<Arc<LoadedConfig>>>,
+  config_generation: Arc<AtomicU64>,
+  secret_salt: Arc<StdRwLock<Option<OsString>>>,
   pub resources: crate::resources::Updater,
   instances: Arc<RwLock<HashMap<String, Arc<InstanceControl>>>>,
   transfers: Arc<Mutex<HashMap<Uuid, TransferRecord>>>,
@@ -74,6 +77,9 @@ struct InstanceControl {
   restart_delay_seconds: u64,
   daily_restart: Option<DailyRestartDefinition>,
   daily_restart_tracker: Mutex<DailyRestartTracker>,
+  config_generation: u64,
+  is_proxy: bool,
+  update_empty_since: Mutex<Option<u64>>,
   idle_timeout_seconds: Option<u64>,
   operator_players: bool,
   launch_spec: LaunchSpec,
@@ -286,9 +292,12 @@ impl DailyRestartTracker {
 
 impl InstanceManager {
   pub fn new(config: Arc<LoadedConfig>) -> Self {
+    let shared_config = Arc::new(StdRwLock::new(config));
     Self {
-      resources: crate::resources::Updater::new(config.clone()),
-      config,
+      resources: crate::resources::Updater::new_shared(shared_config.clone()),
+      config: shared_config,
+      config_generation: Arc::new(AtomicU64::new(0)),
+      secret_salt: Arc::new(StdRwLock::new(std::env::var_os("SECRET_SALT"))),
       instances: Arc::new(RwLock::new(HashMap::new())),
       transfers: Arc::new(Mutex::new(HashMap::new())),
       players: Arc::new(RwLock::new(HashMap::new())),
@@ -303,6 +312,62 @@ impl InstanceManager {
       probe_ports: true,
       shutting_down: Arc::new(AtomicBool::new(false)),
     }
+  }
+
+  pub fn current_config(&self) -> Arc<LoadedConfig> {
+    self
+      .config
+      .read()
+      .unwrap_or_else(|error| error.into_inner())
+      .clone()
+  }
+
+  fn current_secret_salt(&self) -> Option<OsString> {
+    self
+      .secret_salt
+      .read()
+      .unwrap_or_else(|error| error.into_inner())
+      .clone()
+  }
+
+  pub async fn reload(
+    &self,
+    next: Arc<LoadedConfig>,
+    secret_salt: Option<OsString>,
+  ) -> Result<(), ManagerError> {
+    let current = self.current_config();
+    if current.value.api.port != next.value.api.port
+      || current.value.api.token != next.value.api.token
+      || current.value.bridge.token != next.value.bridge.token
+      || current.value.ports.velocity != next.value.ports.velocity
+      || current.value.postgresql != next.value.postgresql
+    {
+      return Err(ManagerError::State(
+        "cannot hot-reload changes to API, bridge token, velocity port, or PostgreSQL settings"
+          .into(),
+      ));
+    }
+    {
+      let mut slot = self
+        .config
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+      *slot = next;
+    }
+    if let Some(salt) = secret_salt {
+      let mut slot = self
+        .secret_salt
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+      *slot = Some(salt);
+    }
+    let generation = self.config_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    tracing::info!(
+      generation,
+      "Reloaded scheduler configuration for running daemon"
+    );
+    self.ensure_autostart().await;
+    Ok(())
   }
 
   pub async fn replace_players(&self, players: Vec<PlayerPresence>) {
@@ -333,7 +398,8 @@ impl InstanceManager {
   pub async fn initialize(&self) -> Result<(), ManagerError> {
     let _operations = self.solo_operations.lock().await;
     let games = self.solo_games().await?;
-    let saves_root = self.config.resolve(&self.config.value.paths.saves);
+    let config = self.current_config();
+    let saves_root = config.resolve(&config.value.paths.saves);
     let mut sessions = HashMap::<String, SoloSessionRecord>::new();
     for game in games
       .into_iter()
@@ -468,8 +534,8 @@ impl InstanceManager {
     }
     self.ensure_solo_players_online(&players).await?;
     let timestamp = now();
-    let template_id = match &self
-      .config
+    let config = self.current_config();
+    let template_id = match &config
       .load_server(&game.server_id)
       .await
       .map_err(layout::LayoutError::from)?
@@ -483,7 +549,7 @@ impl InstanceManager {
       }
     };
     let (persistence, metadata) = solo::create_from_config(
-      &self.config.pinned(),
+      &config.pinned(),
       &request.game_id,
       &template_id,
       request.owner,
@@ -838,7 +904,7 @@ impl InstanceManager {
   async fn solo_game(&self, game_id: &str) -> Result<SoloGame, ManagerError> {
     validate_id(game_id).map_err(layout::LayoutError::from)?;
     let game = self
-      .config
+      .current_config()
       .game_definitions()
       .await
       .map_err(layout::LayoutError::from)?
@@ -859,7 +925,7 @@ impl InstanceManager {
   async fn solo_games(&self) -> Result<Vec<SoloGame>, ManagerError> {
     Ok(
       self
-        .config
+        .current_config()
         .game_definitions()
         .await
         .map_err(layout::LayoutError::from)?
@@ -996,7 +1062,7 @@ impl InstanceManager {
     players: Vec<String>,
   ) -> Result<InstanceInfo, ManagerError> {
     let definition = self
-      .config
+      .current_config()
       .load_server(server_id)
       .await
       .map_err(layout::LayoutError::from)?;
@@ -1060,17 +1126,19 @@ impl InstanceManager {
     spec: LaunchSpec,
     players: Vec<String>,
   ) -> Result<InstanceInfo, ManagerError> {
-    let lock_config = self.config.clone();
+    let config = self.current_config();
+    let config_generation = self.config_generation.load(Ordering::Acquire);
+    let lock_config = config.clone();
     let _publication = tokio::task::spawn_blocking(move || {
       crate::deployment::PublicationLock::acquire(&lock_config, false)
     })
     .await
     .map_err(|e| ManagerError::State(e.to_string()))?
     .map_err(|source| ManagerError::Io {
-      path: crate::deployment::root(&self.config),
+      path: crate::deployment::root(&config),
       source,
     })?;
-    let pinned = Arc::new(self.config.pinned_for(&spec.definition_id));
+    let pinned = Arc::new(config.pinned_for(&spec.definition_id));
     let definition = pinned
       .load_server(&spec.definition_id)
       .await
@@ -1121,8 +1189,7 @@ impl InstanceManager {
         return Err(error);
       }
     };
-    let mut command =
-      create_process_command(&pinned, &prepared, || std::env::var_os("SECRET_SALT"));
+    let mut command = create_process_command(&pinned, &prepared, || self.current_secret_salt());
     let mut child = match spawn_instance_process(&mut command, &prepared).await {
       Ok(child) => child,
       Err(error) => {
@@ -1208,6 +1275,9 @@ impl InstanceManager {
         .then(|| prepared.definition.daily_restart.clone())
         .flatten(),
       daily_restart_tracker: Mutex::new(DailyRestartTracker::default()),
+      config_generation,
+      is_proxy: prepared.definition.core.kind.eq_ignore_ascii_case("velocity"),
+      update_empty_since: Mutex::new(None),
       idle_timeout_seconds: prepared.definition.idle_timeout_seconds,
       operator_players: prepared.definition.operator_players,
       launch_spec: spec.clone(),
@@ -1255,9 +1325,10 @@ impl InstanceManager {
   }
 
   async fn reserve_port(&self, core_kind: &str) -> Result<u16, ManagerError> {
+    let config = self.current_config();
     let mut allocated = self.allocated_ports.lock().await;
     if core_kind.eq_ignore_ascii_case("velocity") {
-      let port = self.config.value.ports.velocity;
+      let port = config.value.ports.velocity;
       if allocated.contains(&port) || self.probe_ports && !port_available(port).await {
         return Err(ManagerError::PortUnavailable(port));
       }
@@ -1270,8 +1341,8 @@ impl InstanceManager {
     let mut unavailable = allocated.clone();
     unavailable.extend(cooldowns.keys().copied());
     while let Some(port) = first_available_port(
-      self.config.value.ports.start,
-      self.config.value.ports.end,
+      config.value.ports.start,
+      config.value.ports.end,
       &unavailable,
     ) {
       if !self.probe_ports || port_available(port).await {
@@ -1281,8 +1352,8 @@ impl InstanceManager {
       unavailable.insert(port);
     }
     Err(ManagerError::PortRangeExhausted {
-      start: self.config.value.ports.start,
-      end: self.config.value.ports.end,
+      start: config.value.ports.start,
+      end: config.value.ports.end,
     })
   }
 
@@ -1296,7 +1367,7 @@ impl InstanceManager {
     players: Vec<String>,
   ) -> Result<InstanceInfo, ManagerError> {
     let definition = self
-      .config
+      .current_config()
       .load_server(server_id)
       .await
       .map_err(layout::LayoutError::from)?;
@@ -1434,7 +1505,7 @@ impl InstanceManager {
       instance.launch_spec.clone()
     } else {
       let definition = self
-        .config
+        .current_config()
         .load_server(server_id)
         .await
         .map_err(layout::LayoutError::from)?;
@@ -1735,7 +1806,7 @@ impl InstanceManager {
     players: Vec<Uuid>,
   ) -> Result<(), ManagerError> {
     let external = self
-      .config
+      .current_config()
       .external_servers()
       .await
       .map_err(layout::LayoutError::from)?;
@@ -1790,7 +1861,8 @@ impl InstanceManager {
           player,
           address: address.clone(),
           next_attempt: timestamp,
-          expires_at: timestamp.saturating_add(self.config.value.bridge.transfer_timeout_seconds),
+          expires_at: timestamp
+            .saturating_add(self.current_config().value.bridge.transfer_timeout_seconds),
           attempts: 0,
         },
       );
@@ -1845,8 +1917,9 @@ impl InstanceManager {
   }
 
   pub async fn pending_transfers(&self) -> Vec<PendingTransfer> {
+    let config = self.current_config();
     let timestamp = now();
-    let retry = self.config.value.bridge.transfer_retry_seconds;
+    let retry = config.value.bridge.transfer_retry_seconds;
     let instances = self
       .instances
       .read()
@@ -1861,7 +1934,7 @@ impl InstanceManager {
         ready_servers.insert(info.server_id.clone());
       }
     }
-    let external = match self.config.external_servers().await {
+    let external = match config.external_servers().await {
       Ok(destinations) => destinations,
       Err(error) => {
         tracing::warn!(%error, "External transfer catalog could not be loaded");
@@ -1870,11 +1943,7 @@ impl InstanceManager {
     };
     let mut transfers = self.transfers.lock().await;
     transfers.retain(|_, transfer| {
-      transfer_active(
-        transfer,
-        timestamp,
-        self.config.value.bridge.transfer_max_attempts,
-      )
+      transfer_active(transfer, timestamp, config.value.bridge.transfer_max_attempts)
     });
     let mut result = Vec::new();
     for transfer in transfers.values_mut() {
@@ -1910,14 +1979,15 @@ impl InstanceManager {
     match status {
       TransferResultStatus::Success => {}
       TransferResultStatus::Failure => {
+        let config = self.current_config();
         let timestamp = now();
         if transfer_active(
           &transfer,
           timestamp,
-          self.config.value.bridge.transfer_max_attempts,
+          config.value.bridge.transfer_max_attempts,
         ) && !terminal_transfer_failure(&message)
         {
-          transfer.next_attempt = timestamp + self.config.value.bridge.transfer_retry_seconds;
+          transfer.next_attempt = timestamp + config.value.bridge.transfer_retry_seconds;
           transfers.insert(transfer_id, transfer);
         }
       }
@@ -1947,13 +2017,15 @@ impl InstanceManager {
           && timestamp.saturating_sub(info.started_at) > instance.startup_timeout_seconds;
         let heartbeat_expired = info.state == InstanceState::Ready
           && info.last_heartbeat.is_some_and(|heartbeat| {
-            timestamp.saturating_sub(heartbeat) > self.config.value.bridge.heartbeat_timeout_seconds
+            timestamp.saturating_sub(heartbeat)
+              > self.current_config().value.bridge.heartbeat_timeout_seconds
           });
         if startup_expired || heartbeat_expired {
           let _ = self.stop(&info.server_id).await;
           instance.info.write().await.state = InstanceState::Failed;
         }
       }
+      self.ensure_pending_update_restarts().await;
       self.ensure_daily_restarts().await;
       self.ensure_solo_world_cleanup().await;
     }
@@ -2084,7 +2156,7 @@ impl InstanceManager {
         }
         DailyRestartAction::Restart => {
           let stop_on_demand = self
-            .config
+            .current_config()
             .load_server(&instance.launch_spec.definition_id)
             .await
             .ok()
@@ -2107,14 +2179,91 @@ impl InstanceManager {
     }
   }
 
+  async fn ensure_pending_update_restarts(&self) {
+    let current_generation = self.config_generation.load(Ordering::Acquire);
+    let config = self.current_config();
+    let instances = self
+      .instances
+      .read()
+      .await
+      .values()
+      .cloned()
+      .collect::<Vec<_>>();
+    let (total_online, online_by_server) = {
+      let players = self.players.read().await;
+      let mut counts = HashMap::<String, usize>::new();
+      for player in players.values() {
+        if let Some(server_id) = &player.server_id {
+          *counts.entry(server_id.clone()).or_default() += 1;
+        }
+      }
+      (players.len(), counts)
+    };
+    let timestamp = now();
+    for instance in instances {
+      let info = instance.info.read().await.clone();
+      if info.state != InstanceState::Ready {
+        continue;
+      }
+      let needs_update = instance.config_generation < current_generation;
+      let required = if needs_update && instance.launch_spec.persistence.is_none() {
+        config
+          .load_server(&instance.launch_spec.definition_id)
+          .await
+          .ok()
+          .is_some_and(|definition| required_server(&definition))
+      } else {
+        false
+      };
+      let pending = instance.pending_players.lock().await.len();
+      let online_players = if instance.is_proxy {
+        total_online.saturating_add(pending)
+      } else {
+        online_by_server
+          .get(&info.server_id)
+          .copied()
+          .unwrap_or_default()
+          .saturating_add(pending)
+      };
+      let should_restart = {
+        let mut empty_since = instance.update_empty_since.lock().await;
+        evaluate_pending_update_restart(
+          needs_update,
+          required,
+          online_players,
+          &mut empty_since,
+          timestamp,
+          UPDATE_RESTART_EMPTY_GRACE_SECONDS,
+        )
+      };
+      if should_restart {
+        tracing::info!(
+          server_id = %info.server_id,
+          instance_generation = instance.config_generation,
+          current_generation,
+          empty_grace_seconds = UPDATE_RESTART_EMPTY_GRACE_SECONDS,
+          "Restarting empty required server to apply pending update"
+        );
+        if let Err(error) = self.restart(&info.server_id).await {
+          tracing::error!(
+            server_id = %info.server_id,
+            %error,
+            "Pending update restart failed"
+          );
+        }
+      }
+    }
+  }
+
   async fn ensure_autostart(&self) {
-    let Ok(ids) = self.config.server_ids().await else {
+    let config = self.current_config();
+    let Ok(ids) = config.server_ids().await else {
       tracing::error!("Failed to enumerate server definitions for autostart");
       return;
     };
     let mut definitions = Vec::new();
     for id in ids {
-      match self.config.load_server(&id).await {
+      match config.load_server(&id).await {
         Ok(definition) if required_server(&definition) => definitions.push((id, definition)),
         Ok(_) => {}
         Err(error) => {
@@ -2150,7 +2299,8 @@ impl InstanceManager {
   }
 
   async fn latest_log(&self, server_id: &str) -> Result<std::path::PathBuf, ManagerError> {
-    let directory = self.config.resolve(&self.config.value.paths.logs);
+    let config = self.current_config();
+    let directory = config.resolve(&config.value.paths.logs);
     let mut entries = fs::read_dir(&directory)
       .await
       .map_err(|source| ManagerError::Io {
@@ -2657,6 +2807,31 @@ pub(crate) fn required_server(definition: &crate::config::ServerDefinition) -> b
     })
 }
 
+fn evaluate_pending_update_restart(
+  needs_update: bool,
+  required: bool,
+  online_players: usize,
+  empty_since: &mut Option<u64>,
+  timestamp: u64,
+  grace_seconds: u64,
+) -> bool {
+  if !needs_update || !required || online_players > 0 {
+    *empty_since = None;
+    return false;
+  }
+  match *empty_since {
+    None => {
+      *empty_since = Some(timestamp);
+      false
+    }
+    Some(since) if timestamp.saturating_sub(since) >= grace_seconds => {
+      *empty_since = None;
+      true
+    }
+    Some(_) => false,
+  }
+}
+
 fn stop_for_daily_maintenance(definition: &crate::config::ServerDefinition) -> bool {
   definition.gamevoting.as_ref().is_some_and(|game| {
     game.solo && game.solo_mode == SoloMode::Shared && game.solo_startup == SoloStartup::OnDemand
@@ -2951,7 +3126,7 @@ mod tests {
     assert_eq!(transfers[0].server_id, "survival");
     assert!(manager.list().await.is_empty());
     assert!(manager.allocated_ports.lock().await.is_empty());
-    assert!(manager.config.load_server("survival").await.is_err());
+    assert!(manager.current_config().load_server("survival").await.is_err());
     assert!(manager.stop("survival").await.is_err());
     assert!(!directory.path().join(".runtime/survival").exists());
     assert!(manager.join_external("survival", vec![]).await.is_err());
@@ -2975,7 +3150,7 @@ mod tests {
     fs::write(&path, serde_json::to_vec(&conflicting).unwrap())
       .await
       .unwrap();
-    assert!(manager.config.external_servers().await.is_err());
+    assert!(manager.current_config().external_servers().await.is_err());
   }
 
   fn presence(player: Uuid) -> PlayerPresence {
@@ -4146,8 +4321,8 @@ mod tests {
   #[tokio::test]
   async fn released_child_port_observes_reuse_cooldown() {
     let (_directory, manager) = solo_test_manager(SoloMode::Shared, SoloStartup::OnDemand).await;
-    let start = manager.config.value.ports.start;
-    let end = manager.config.value.ports.end;
+    let start = manager.current_config().value.ports.start;
+    let end = manager.current_config().value.ports.end;
     let released_at = Instant::now();
     manager.allocated_ports.lock().await.insert(start);
 
@@ -4183,15 +4358,15 @@ mod tests {
   #[tokio::test]
   async fn velocity_port_does_not_enter_reuse_cooldown() {
     let (_directory, manager) = solo_test_manager(SoloMode::Shared, SoloStartup::OnDemand).await;
-    let velocity = manager.config.value.ports.velocity;
+    let velocity = manager.current_config().value.ports.velocity;
     manager.allocated_ports.lock().await.insert(velocity);
 
     release_instance_port(
       &manager.allocated_ports,
       &manager.port_cooldowns,
       velocity,
-      manager.config.value.ports.start,
-      manager.config.value.ports.end,
+      manager.current_config().value.ports.start,
+      manager.current_config().value.ports.end,
       Instant::now(),
     )
     .await;
@@ -4263,6 +4438,84 @@ mod tests {
       ),
       DailyRestartAction::Restart
     );
+  }
+
+  #[test]
+  fn pending_update_restart_waits_ten_empty_minutes_for_required_servers_only() {
+    let mut empty_since = None;
+    // Non-required servers never auto-restart for updates; they shut down on idle.
+    assert!(!evaluate_pending_update_restart(
+      true,
+      false,
+      0,
+      &mut empty_since,
+      100,
+      UPDATE_RESTART_EMPTY_GRACE_SECONDS
+    ));
+    assert_eq!(empty_since, None);
+
+    // Up-to-date required servers do not restart.
+    assert!(!evaluate_pending_update_restart(
+      false,
+      true,
+      0,
+      &mut empty_since,
+      100,
+      UPDATE_RESTART_EMPTY_GRACE_SECONDS
+    ));
+    assert_eq!(empty_since, None);
+
+    // Outdated required server starts empty grace timer when empty.
+    assert!(!evaluate_pending_update_restart(
+      true,
+      true,
+      0,
+      &mut empty_since,
+      1_000,
+      UPDATE_RESTART_EMPTY_GRACE_SECONDS
+    ));
+    assert_eq!(empty_since, Some(1_000));
+
+    // Still under 10 minutes -> do not restart yet.
+    assert!(!evaluate_pending_update_restart(
+      true,
+      true,
+      0,
+      &mut empty_since,
+      1_599,
+      UPDATE_RESTART_EMPTY_GRACE_SECONDS
+    ));
+    assert_eq!(empty_since, Some(1_000));
+
+    // A player joins -> timer resets.
+    assert!(!evaluate_pending_update_restart(
+      true,
+      true,
+      1,
+      &mut empty_since,
+      1_600,
+      UPDATE_RESTART_EMPTY_GRACE_SECONDS
+    ));
+    assert_eq!(empty_since, None);
+
+    // Empty again -> starts fresh 10-minute window and triggers at +600s.
+    assert!(!evaluate_pending_update_restart(
+      true,
+      true,
+      0,
+      &mut empty_since,
+      2_000,
+      UPDATE_RESTART_EMPTY_GRACE_SECONDS
+    ));
+    assert!(evaluate_pending_update_restart(
+      true,
+      true,
+      0,
+      &mut empty_since,
+      2_600,
+      UPDATE_RESTART_EMPTY_GRACE_SECONDS
+    ));
+    assert_eq!(empty_since, None);
   }
 
   #[test]
@@ -4597,6 +4850,9 @@ mod tests {
         restart_delay_seconds: prepared.definition.restart_delay_seconds,
         daily_restart: prepared.definition.daily_restart.clone(),
         daily_restart_tracker: Mutex::new(DailyRestartTracker::default()),
+        config_generation: 0,
+        is_proxy: prepared.definition.core.kind.eq_ignore_ascii_case("velocity"),
+        update_empty_since: Mutex::new(None),
         idle_timeout_seconds: prepared.definition.idle_timeout_seconds,
         operator_players: prepared.definition.operator_players,
         launch_spec: LaunchSpec::static_server("game"),
