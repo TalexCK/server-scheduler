@@ -204,6 +204,12 @@ fn is_dependency_file(relative: &Path) -> bool {
       _ => None,
     })
     .collect::<Vec<_>>();
+  if components.len() == 1 {
+    return matches!(
+      components[0].to_ascii_lowercase().as_str(),
+      "server.jar" | "fabric-server-launcher.properties"
+    );
+  }
   components.len() > 1
     && components[..components.len() - 1].iter().any(|component| {
       matches!(
@@ -512,13 +518,25 @@ mod tests {
     fs::write(root.join("config/example/config.yml"), b"three")
       .await
       .unwrap();
+    fs::write(root.join("server.jar"), b"vanilla")
+      .await
+      .unwrap();
+    fs::write(root.join("fabric-server-launcher.properties"), b"serverJar=server.jar\n")
+      .await
+      .unwrap();
+    fs::write(root.join("eula.txt"), b"eula=true")
+      .await
+      .unwrap();
 
     let files = snapshot(root).await.unwrap();
 
-    assert_eq!(files.len(), 3);
+    assert_eq!(files.len(), 5);
     assert!(files.contains_key(".inject/inject-support.jar"));
     assert!(files.contains_key("libraries/example/library.jar"));
     assert!(files.contains_key("plugins/example/libs/library.jar"));
+    assert!(files.contains_key("server.jar"));
+    assert!(files.contains_key("fabric-server-launcher.properties"));
+    assert!(!files.contains_key("eula.txt"));
   }
 
   #[tokio::test]

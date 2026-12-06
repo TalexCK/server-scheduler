@@ -203,6 +203,7 @@ async fn prepare_at(
   }
   if !local_only {
     warm_paper(&config, id, stage, &definition).await?;
+    warm_fabric(&config, id, stage, &definition).await?;
   }
   let revision = fingerprint(stage)?;
   let old_revision = std::fs::read_to_string(current.join("revision")).ok();
@@ -450,29 +451,42 @@ async fn warm_paper(
     .as_ref()
     .ok_or_else(|| io::Error::other("Paper entry point must be configured"))?;
   let core = stage.join(".paper-preparation");
-  clone_tree(&resource_core, &core)?;
-  eprintln!("{id}: preparing Paper/Mojang runtime dependencies");
-  crate::dependency_cache::materialize(config, id, &core).await?;
-  let baseline = crate::dependency_cache::snapshot(&core).await?;
-  let output = crate::resources::logged_command(
-    crate::resources::java_command(config, definition.core.java)
-      .arg("-jar")
-      .arg(core.join(jar))
-      .arg("--help")
-      .current_dir(&core)
-      .stdin(std::process::Stdio::null()),
-    Duration::from_secs(600),
-  )
-  .await?;
-  if !output.status.success() {
-    return Err(
-      io::Error::other(format!(
-        "{id}: Paper dependency preparation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-      ))
-      .into(),
-    );
-  }
+  let mut attempt = 0u64;
+  let baseline = loop {
+    attempt += 1;
+    if core.exists() {
+      tokio::fs::remove_dir_all(&core).await?;
+    }
+    clone_tree(&resource_core, &core)?;
+    eprintln!("{id}: preparing Paper/Mojang runtime dependencies");
+    crate::dependency_cache::materialize(config, id, &core).await?;
+    let baseline = crate::dependency_cache::snapshot(&core).await?;
+    let output = crate::resources::logged_command(
+      crate::resources::java_command(config, definition.core.java)
+        .arg("-jar")
+        .arg(core.join(jar))
+        .arg("--help")
+        .current_dir(&core)
+        .stdin(std::process::Stdio::null()),
+      Duration::from_secs(600),
+    )
+    .await?;
+    if output.status.success() {
+      break baseline;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if attempt >= 3 {
+      let _ = tokio::fs::remove_dir_all(&core).await;
+      return Err(
+        io::Error::other(format!(
+          "{id}: Paper dependency preparation failed: {stderr}"
+        ))
+        .into(),
+      );
+    }
+    eprintln!("{id}: Paper dependency preparation attempt {attempt}/3 failed, retrying: {stderr}");
+    tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
+  };
   let versions = core
     .join("versions")
     .join(&definition.core.minecraft_version);
@@ -481,6 +495,7 @@ async fn warm_paper(
       .filter_map(|e| e.ok())
       .all(|e| e.path().extension().is_none_or(|e| e != "jar"))
   {
+    let _ = tokio::fs::remove_dir_all(&core).await;
     return Err(
       io::Error::other(format!(
         "{id}: Paper did not prepare a runnable Minecraft JAR"
@@ -491,6 +506,127 @@ async fn warm_paper(
   crate::dependency_cache::capture(config, id, &core, &baseline).await?;
   tokio::fs::remove_dir_all(core).await?;
   Ok(())
+}
+
+async fn warm_fabric(
+  config: &LoadedConfig,
+  id: &str,
+  stage: &Path,
+  definition: &ServerDefinition,
+) -> Result<()> {
+  if definition.core.kind != "fabric" {
+    return Ok(());
+  }
+  let resource_core = crate::layout::resolve_core_version(
+    &stage.join("cores").join(&definition.core.kind),
+    None,
+    &definition.core.minecraft_version,
+    definition.core.loader_version.as_deref(),
+  )
+  .await?;
+  let jar = definition
+    .core
+    .jar
+    .as_ref()
+    .ok_or_else(|| io::Error::other("Fabric entry point must be configured"))?;
+  // Pre-expanded Fabric core bundles already ship server.jar alongside libraries.
+  if resource_core.join("server.jar").is_file() {
+    return Ok(());
+  }
+  let reuse_cached = std::fs::read(
+    server_root(config, id)
+      .join("servers")
+      .join(format!("{id}.json")),
+  )
+  .ok()
+  .and_then(|bytes| serde_json::from_slice::<ServerDefinition>(&bytes).ok())
+  .is_some_and(|previous| {
+    previous.core.kind == "fabric"
+      && previous.core.minecraft_version == definition.core.minecraft_version
+  });
+  let core = stage.join(".fabric-preparation");
+  let mut attempt = 0u64;
+  let baseline = loop {
+    attempt += 1;
+    if core.exists() {
+      tokio::fs::remove_dir_all(&core).await?;
+    }
+    clone_tree(&resource_core, &core)?;
+    eprintln!("{id}: preparing Fabric/Mojang runtime dependencies");
+    if reuse_cached {
+      crate::dependency_cache::materialize(config, id, &core).await?;
+    }
+    let baseline = crate::dependency_cache::snapshot(&core).await?;
+    let output = crate::resources::logged_command(
+      crate::resources::java_command(config, definition.core.java)
+        .arg("-jar")
+        .arg(core.join(jar))
+        .arg("--help")
+        .current_dir(&core)
+        .stdin(std::process::Stdio::null()),
+      Duration::from_secs(600),
+    )
+    .await?;
+    if output.status.success() {
+      break baseline;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if attempt >= 3 {
+      let _ = tokio::fs::remove_dir_all(&core).await;
+      return Err(
+        io::Error::other(format!(
+          "{id}: Fabric dependency preparation failed: {stderr}"
+        ))
+        .into(),
+      );
+    }
+    eprintln!("{id}: Fabric dependency preparation attempt {attempt}/3 failed, retrying: {stderr}");
+    tokio::time::sleep(Duration::from_secs(attempt * 2)).await;
+  };
+  if !fabric_server_jar_present(&core)? {
+    let _ = tokio::fs::remove_dir_all(&core).await;
+    return Err(
+      io::Error::other(format!(
+        "{id}: Fabric did not prepare a runnable Minecraft JAR"
+      ))
+      .into(),
+    );
+  }
+  crate::dependency_cache::capture(config, id, &core, &baseline).await?;
+  tokio::fs::remove_dir_all(core).await?;
+  Ok(())
+}
+
+fn fabric_server_jar_present(core: &Path) -> io::Result<bool> {
+  if core.join("server.jar").is_file() {
+    return Ok(true);
+  }
+  for dir in [core.join(".fabric"), core.join("versions")] {
+    if has_jar_under(&dir)? {
+      return Ok(true);
+    }
+  }
+  Ok(false)
+}
+
+fn has_jar_under(dir: &Path) -> io::Result<bool> {
+  if !dir.is_dir() {
+    return Ok(false);
+  }
+  let mut pending = vec![dir.to_path_buf()];
+  while let Some(current) = pending.pop() {
+    for entry in std::fs::read_dir(&current)? {
+      let entry = entry?;
+      let path = entry.path();
+      let kind = entry.file_type()?;
+      if kind.is_dir() {
+        pending.push(path);
+      } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jar") {
+        return Ok(true);
+      }
+    }
+  }
+  Ok(false)
 }
 
 pub fn rollback(config: &LoadedConfig, id: &str) -> Result<()> {
@@ -699,6 +835,51 @@ mod tests {
     assert!(
       !server_root(&config, "game")
         .join("cores/paper/1.21.11/versions")
+        .exists()
+    );
+  }
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn fabric_dependencies_are_prepared_before_publication_and_reused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, config) = fixture().await;
+    let root = temp.path();
+    let definition = root.join("servers/game.json");
+    let mut value: serde_json::Value =
+      serde_json::from_slice(&std::fs::read(&definition).unwrap()).unwrap();
+    value["core"]["jar"] = "fabric-server-launch.jar".into();
+    std::fs::write(&definition, serde_json::to_vec(&value).unwrap()).unwrap();
+    let cores_path = root.join("cores.json");
+    let mut manifest: Manifest =
+      serde_json::from_slice(&std::fs::read(&cores_path).unwrap()).unwrap();
+    let bundle = manifest.artifacts.get_mut("fabric/1.21.11").unwrap();
+    bundle.files[0].target = "fabric-server-launch.jar".into();
+    std::fs::write(&cores_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let java = root.join("java21/bin/java");
+    std::fs::create_dir_all(java.parent().unwrap()).unwrap();
+    std::fs::write(
+      &java,
+      b"#!/bin/sh\nmkdir -p .fabric/server libraries/net/fabricmc\nprintf vanilla > server.jar\nprintf loader > libraries/net/fabricmc/loader.jar\nprintf 'serverJar=server.jar\n' > fabric-server-launcher.properties\necho 'prepared Fabric Minecraft'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(java, std::fs::Permissions::from_mode(0o755)).unwrap();
+    prepare(config.clone(), "game", false).await.unwrap();
+    let manifest_path = config
+      .resolve(&config.value.paths.dependencies)
+      .join("manifests/servers/game.json");
+    assert!(manifest_path.is_file());
+    let manifest_text = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(manifest_text.contains("\"server.jar\""));
+    assert!(manifest_text.contains("\"fabric-server-launcher.properties\""));
+    assert!(manifest_text.contains("\"libraries/net/fabricmc/loader.jar\""));
+    assert!(
+      server_root(&config, "game")
+        .join("cores/fabric/1.21.11/fabric-server-launch.jar")
+        .is_file()
+    );
+    assert!(
+      !server_root(&config, "game")
+        .join("cores/fabric/1.21.11/server.jar")
         .exists()
     );
   }
