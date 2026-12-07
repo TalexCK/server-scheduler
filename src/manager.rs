@@ -423,7 +423,7 @@ impl InstanceManager {
             .len()
             != metadata.players.len()
           || metadata.created > metadata.updated
-          || metadata.updated > metadata.expires
+          || (metadata.expires > 0 && metadata.updated > metadata.expires)
         {
           return Err(ManagerError::State(format!(
             "invalid solo world metadata at {}",
@@ -458,7 +458,7 @@ impl InstanceManager {
             startup: game.definition.solo_startup,
             created: metadata.created,
             updated: metadata.updated,
-            expires: Some(metadata.expires),
+            expires: solo::effective_expires(metadata.expires, game.definition.solo_retention_days),
             persistence: Some(SoloPersistence {
               root,
               retention_days: game.definition.solo_retention_days,
@@ -570,7 +570,7 @@ impl InstanceManager {
       startup: game.definition.solo_startup,
       created: metadata.created,
       updated: metadata.updated,
-      expires: Some(metadata.expires),
+      expires: solo::effective_expires(metadata.expires, game.definition.solo_retention_days),
       persistence: Some(persistence),
     };
     self
@@ -708,7 +708,7 @@ impl InstanceManager {
       solo::touch(persistence, &mut metadata, now()).await?;
       if let Some(current) = self.solo_sessions.write().await.get_mut(&record.session_id) {
         current.updated = metadata.updated;
-        current.expires = Some(metadata.expires);
+        current.expires = solo::effective_expires(metadata.expires, persistence.retention_days);
       }
     }
     let current = self
@@ -2540,7 +2540,7 @@ async fn supervise(
         && let Some(session) = context.solo_sessions.write().await.get_mut(&session_id)
       {
         session.updated = metadata.updated;
-        session.expires = Some(metadata.expires);
+        session.expires = solo::effective_expires(metadata.expires, persistence.retention_days);
       }
       Ok::<(), solo::SoloError>(())
     }

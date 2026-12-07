@@ -421,6 +421,8 @@ struct GameCatalogQuery {
   include_voting: bool,
   #[serde(default)]
   include_external: bool,
+  #[serde(default)]
+  include_permission: bool,
 }
 
 async fn bridge_games(
@@ -433,22 +435,27 @@ async fn bridge_games(
     .await
     .map_err(crate::layout::LayoutError::from)
     .map_err(ManagerError::from)?;
+  let include_external = query.include_external || query.include_permission;
+  let include_voting = query.include_voting || include_external;
   let mut entries = games
     .into_iter()
     .map(|(server_id, game)| {
-      let mut row = format_game_catalog_entry(
-        &server_id,
-        &game,
-        query.include_voting || query.include_external,
-      );
-      if query.include_external {
+      let mut row = format_game_catalog_entry(&server_id, &game, include_voting);
+      if include_external {
         row.pop();
         row.push_str("\t\t\n");
+      }
+      if query.include_permission {
+        row.pop();
+        row.push_str(&format!(
+          "\t{}\n",
+          encode_game_field(game.permission.as_deref().unwrap_or_default())
+        ));
       }
       (game.order, game.id.to_lowercase(), row)
     })
     .collect::<Vec<_>>();
-  if query.include_external {
+  if include_external {
     let external = config
       .external_servers()
       .await
@@ -463,6 +470,13 @@ async fn bridge_games(
         encode_game_field(&destination.address.to_string()),
         encode_game_field(&destination.minecraft_version)
       ));
+      if query.include_permission {
+        row.pop();
+        row.push_str(&format!(
+          "\t{}\n",
+          encode_game_field(game.permission.as_deref().unwrap_or_default())
+        ));
+      }
       entries.push((game.order, game.id.to_lowercase(), row));
     }
   }
@@ -1039,6 +1053,7 @@ mod tests {
       Query(GameCatalogQuery {
         include_voting: true,
         include_external: true,
+        include_permission: false,
       }),
     )
     .await

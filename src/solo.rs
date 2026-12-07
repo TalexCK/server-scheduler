@@ -38,7 +38,14 @@ pub fn shared_session_id(server_id: &str) -> String {
 }
 
 pub fn expires_at(timestamp: u64, retention_days: u32) -> u64 {
+  if retention_days == 0 {
+    return 0;
+  }
   timestamp.saturating_add(u64::from(retention_days).saturating_mul(86_400))
+}
+
+pub fn effective_expires(expires: u64, retention_days: u32) -> Option<u64> {
+  (retention_days > 0 && expires > 0).then_some(expires)
 }
 
 #[cfg(test)]

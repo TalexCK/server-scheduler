@@ -806,6 +806,8 @@ pub struct GameVotingDefinition {
   pub solo_max_players: u32,
   #[serde(default = "default_solo_retention_days")]
   pub solo_retention_days: u32,
+  #[serde(default)]
+  pub permission: Option<String>,
 }
 
 impl GameVotingDefinition {
@@ -855,10 +857,22 @@ impl GameVotingDefinition {
         "GameVoting player limits are invalid".into(),
       ));
     }
-    if self.solo_max_players == 0 || self.solo_retention_days == 0 {
+    if self.solo_max_players == 0 {
       return Err(ConfigError::Validation(
-        "GameVoting solo limits must be greater than zero".into(),
+        "GameVoting solo_max_players must be greater than zero".into(),
       ));
+    }
+    if let Some(permission) = &self.permission {
+      if permission.is_empty()
+        || permission.len() > 128
+        || permission
+          .chars()
+          .any(|ch| ch.is_whitespace() || ch.is_control())
+      {
+        return Err(ConfigError::Validation(
+          "GameVoting permission must be a non-empty permission node without whitespace".into(),
+        ));
+      }
     }
     if self.solo
       && ((self.solo_mode == SoloMode::PlayerWorld && self.solo_max_players < self.min_players)
