@@ -232,7 +232,7 @@ fn generated_config(
     "java": {"21_home":java21,"25_home":java25},
     "paths": {"manifests":source,"files":source.join("files"),"servers":source.join("servers"),
       "cores":cache.join("cores"),"plugins":cache.join("plugins"),"mods":cache.join("mods"),"worlds":cache.join("worlds"),
-      "resources":cache,"dependencies":root.join("cache/dependencies"),"runtime":root.join(".runtime"),
+      "resources":cache,"resource_objects":root.join("cache/resource-objects"),"dependencies":root.join("cache/dependencies"),"runtime":root.join(".runtime"),
       "saves":old.map_or_else(||root.join("saves"),|c|c.resolve(&c.value.paths.saves)),
       "network":root.join("network"),"logs":root.join("logs"),"scheduler_log":root.join("logs/scheduler.log"),
       "pid_file":root.join("state/scheduler.pid")}

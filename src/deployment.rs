@@ -429,6 +429,20 @@ fn fingerprint(path: &Path) -> Result<String> {
   }
   Ok(format!("{:x}", hash.finalize()))
 }
+fn shared_core_cache_id(kind: &str, minecraft_version: &str) -> String {
+  let sanitized_version: String = minecraft_version
+    .chars()
+    .map(|ch| {
+      if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+        ch
+      } else {
+        '_'
+      }
+    })
+    .collect();
+  format!("_core-{kind}-{sanitized_version}")
+}
+
 async fn warm_paper(
   config: &LoadedConfig,
   id: &str,
@@ -450,9 +464,11 @@ async fn warm_paper(
     .jar
     .as_ref()
     .ok_or_else(|| io::Error::other("Paper entry point must be configured"))?;
+  let core_cache_id =
+    shared_core_cache_id(&definition.core.kind, &definition.core.minecraft_version);
   let core = stage.join(".paper-preparation");
   let mut attempt = 0u64;
-  let baseline = loop {
+  let (server_baseline, core_baseline) = loop {
     attempt += 1;
     if core.exists() {
       tokio::fs::remove_dir_all(&core).await?;
@@ -460,7 +476,9 @@ async fn warm_paper(
     clone_tree(&resource_core, &core)?;
     eprintln!("{id}: preparing Paper/Mojang runtime dependencies");
     crate::dependency_cache::materialize(config, id, &core).await?;
-    let baseline = crate::dependency_cache::snapshot(&core).await?;
+    let server_baseline = crate::dependency_cache::snapshot(&core).await?;
+    crate::dependency_cache::materialize(config, &core_cache_id, &core).await?;
+    let core_baseline = crate::dependency_cache::snapshot(&core).await?;
     let output = crate::resources::logged_command(
       crate::resources::java_command(config, definition.core.java)
         .arg("-jar")
@@ -472,7 +490,7 @@ async fn warm_paper(
     )
     .await?;
     if output.status.success() {
-      break baseline;
+      break (server_baseline, core_baseline);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     if attempt >= 3 {
@@ -503,7 +521,8 @@ async fn warm_paper(
       .into(),
     );
   }
-  crate::dependency_cache::capture(config, id, &core, &baseline).await?;
+  crate::dependency_cache::capture(config, id, &core, &server_baseline).await?;
+  crate::dependency_cache::capture(config, &core_cache_id, &core, &core_baseline).await?;
   tokio::fs::remove_dir_all(core).await?;
   Ok(())
 }
@@ -533,30 +552,21 @@ async fn warm_fabric(
   if resource_core.join("server.jar").is_file() {
     return Ok(());
   }
-  let reuse_cached = std::fs::read(
-    server_root(config, id)
-      .join("servers")
-      .join(format!("{id}.json")),
-  )
-  .ok()
-  .and_then(|bytes| serde_json::from_slice::<ServerDefinition>(&bytes).ok())
-  .is_some_and(|previous| {
-    previous.core.kind == "fabric"
-      && previous.core.minecraft_version == definition.core.minecraft_version
-  });
+  let core_cache_id =
+    shared_core_cache_id(&definition.core.kind, &definition.core.minecraft_version);
   let core = stage.join(".fabric-preparation");
   let mut attempt = 0u64;
-  let baseline = loop {
+  let (server_baseline, core_baseline) = loop {
     attempt += 1;
     if core.exists() {
       tokio::fs::remove_dir_all(&core).await?;
     }
     clone_tree(&resource_core, &core)?;
     eprintln!("{id}: preparing Fabric/Mojang runtime dependencies");
-    if reuse_cached {
-      crate::dependency_cache::materialize(config, id, &core).await?;
-    }
-    let baseline = crate::dependency_cache::snapshot(&core).await?;
+    crate::dependency_cache::materialize(config, id, &core).await?;
+    let server_baseline = crate::dependency_cache::snapshot(&core).await?;
+    crate::dependency_cache::materialize(config, &core_cache_id, &core).await?;
+    let core_baseline = crate::dependency_cache::snapshot(&core).await?;
     let output = crate::resources::logged_command(
       crate::resources::java_command(config, definition.core.java)
         .arg("-jar")
@@ -568,7 +578,7 @@ async fn warm_fabric(
     )
     .await?;
     if output.status.success() {
-      break baseline;
+      break (server_baseline, core_baseline);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     if attempt >= 3 {
@@ -592,7 +602,8 @@ async fn warm_fabric(
       .into(),
     );
   }
-  crate::dependency_cache::capture(config, id, &core, &baseline).await?;
+  crate::dependency_cache::capture(config, id, &core, &server_baseline).await?;
+  crate::dependency_cache::capture(config, &core_cache_id, &core, &core_baseline).await?;
   tokio::fs::remove_dir_all(core).await?;
   Ok(())
 }

@@ -462,9 +462,7 @@ impl Updater {
             status.total += files.len().saturating_sub(1);
           }
           for mut file in files {
-            let objects = config
-              .resolve(&config.value.paths.resources)
-              .join("objects");
+            let objects = config.resource_objects_dir();
             let mut attempt = 0;
             let object = loop {
               attempt += 1;
@@ -583,9 +581,7 @@ impl Updater {
       .ok_or_else(|| io::Error::other("Fabric installer download URL missing"))?;
     validate_url(url)?;
     let config = self.current_config();
-    let objects = config
-      .resolve(&config.value.paths.resources)
-      .join("objects");
+    let objects = config.resource_objects_dir();
     let key = format!(
       "{:x}",
       Sha256::digest(format!(

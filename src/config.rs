@@ -123,6 +123,8 @@ pub struct PathsConfig {
   pub saves: PathBuf,
   #[serde(default = "default_resources_path")]
   pub resources: PathBuf,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub resource_objects: Option<PathBuf>,
   #[serde(default = "default_manifests_path")]
   pub manifests: PathBuf,
   pub runtime: PathBuf,
@@ -206,6 +208,16 @@ impl LoadedConfig {
     } else {
       self.root.join(path)
     }
+  }
+
+  pub fn resource_objects_dir(&self) -> PathBuf {
+    self
+      .value
+      .paths
+      .resource_objects
+      .as_ref()
+      .map(|path| self.resolve(path))
+      .unwrap_or_else(|| self.resolve(&self.value.paths.resources).join("objects"))
   }
 
   pub fn java_bin(&self, version: JavaVersion) -> PathBuf {
